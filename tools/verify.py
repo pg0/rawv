@@ -32,7 +32,7 @@ CLEAR_CACHES_BUTTON = "803,466"
 ARROW_KEYS_LIST = "803,379"
 NEXT_PREVIOUS_CHOICE = "747,430"
 # The crop bar while an area is marked, with the info line shown.
-CROP_BUTTON = "890,864"
+CROP_BUTTON = "917,864"
 # The context menu after a right click at CENTER.
 COPY_IMAGE_ITEM = "790,493"
 COPY_PATH_ITEM = "790,516"
@@ -854,10 +854,11 @@ def crop(session):
     states = session.run(jpeg, [
         LANDSCAPE_DRAG, "crop-ratio:16:9", "dump", "crop-ratio:16:9", "dump", "escape",
         "drag:300,200,700,300", "dump", "crop-ratio:3:2", "dump", "crop-ratio:3:2", "dump",
-        "crop-ratio:Original", "dump", "crop-ratio:Original", "dump", "quit",
+        "crop-ratio:Original", "dump", "crop-ratio:Original", "dump",
+        "escape", "crop-ratio:Free", "crop-ratio:Phone", LANDSCAPE_DRAG, "dump", "quit",
     ])
-    check("crop: seven state dumps when turning the shape", len(states) == 7, f"got {len(states)}")
-    if len(states) == 7:
+    check("crop: eight state dumps when turning the shape", len(states) == 8, f"got {len(states)}")
+    if len(states) == 8:
         def shape(state):
             crop_state = state["viewer"]["crop"]
             area = crop_state["selection"]
@@ -877,6 +878,8 @@ def crop(session):
               and states[5]["viewer"]["crop"]["upright"] is False, str(shapes[5]))
         check("crop: clicking Original again stands it upright",
               abs(shapes[6][1] - 2 / 3) < 0.01 and states[6]["viewer"]["crop"]["upright"] is True, str(shapes[6]))
+        check("crop: Phone marks an upright 9:19.5 area", shapes[7][0] == "Phone" and abs(shapes[7][1] - 9 / 19.5) < 0.01,
+              str(shapes[7]))
 
     # Save puts the crop in the place of the original: upright, with the original's EXIF and
     # without its old thumbnail. The original goes to the recycle bin.

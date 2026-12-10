@@ -23,10 +23,12 @@ pub enum AspectRatio {
     FourThree,
     FiveFour,
     SixteenNine,
+    /// A phone's screen, 19.5:9, upright unless turned: for wallpapers.
+    Phone,
 }
 
 impl AspectRatio {
-    pub const ALL: [Self; 7] = [
+    pub const ALL: [Self; 8] = [
         Self::Free,
         Self::Original,
         Self::Square,
@@ -34,6 +36,7 @@ impl AspectRatio {
         Self::FourThree,
         Self::FiveFour,
         Self::SixteenNine,
+        Self::Phone,
     ];
 
     pub fn label(self) -> &'static str {
@@ -45,6 +48,15 @@ impl AspectRatio {
             Self::FourThree => "4:3",
             Self::FiveFour => "5:4",
             Self::SixteenNine => "16:9",
+            Self::Phone => "Phone",
+        }
+    }
+
+    /// What the shape is for, where its label does not say it.
+    pub fn hint(self) -> Option<&'static str> {
+        match self {
+            Self::Phone => Some("Phone wallpaper: 9:19.5, the screen of current phones"),
+            _ => None,
         }
     }
 
@@ -58,6 +70,7 @@ impl AspectRatio {
     fn lies(self, tall: Option<bool>, drag_wide: bool, original: f32) -> bool {
         let as_is = match self {
             Self::Original => original >= 1.0,
+            Self::Phone => false,
             _ => drag_wide,
         };
         tall.map_or(as_is, |tall| !tall)
@@ -89,6 +102,7 @@ impl AspectRatio {
             Self::FourThree => 4.0 / 3.0,
             Self::FiveFour => 1.25,
             Self::SixteenNine => 16.0 / 9.0,
+            Self::Phone => 19.5 / 9.0,
         };
         Some(if wide { landscape } else { 1.0 / landscape })
     }
@@ -367,6 +381,10 @@ pub fn toolbar(ui: &Ui, bottom: f32, bar: &Bar<'_>) -> Vec<Command> {
                             .font(theme::body(12.0))
                             .color(color);
                         let response = ui.selectable_label(chosen, text);
+                        let response = match choice.hint() {
+                            Some(hint) => response.on_hover_text(hint),
+                            None => response,
+                        };
                         let response = if chosen && choice.turns() {
                             response.on_hover_text("Click again to turn all shapes on their side")
                         } else {
@@ -663,6 +681,38 @@ mod tests {
         assert_eq!(AspectRatio::SixteenNine.label_for(false), "16:9");
         assert_eq!(AspectRatio::Square.label_for(true), "1:1");
         assert_eq!(AspectRatio::Original.label_for(true), "Original");
+    }
+
+    #[test]
+    fn the_phone_shape_stands_upright_unless_turned() {
+        let wide_drag = drawn(
+            pos2(0.1, 0.1),
+            pos2(0.9, 0.3),
+            AspectRatio::Phone,
+            None,
+            1.5,
+            1.5,
+        );
+        let pixels = wide_drag.size() * vec2(1.5, 1.0);
+        assert!(
+            (pixels.y / pixels.x - 19.5 / 9.0).abs() < 1e-3,
+            "{pixels:?}"
+        );
+        let turned = drawn(
+            pos2(0.1, 0.1),
+            pos2(0.9, 0.3),
+            AspectRatio::Phone,
+            Some(false),
+            1.5,
+            1.5,
+        );
+        let pixels = turned.size() * vec2(1.5, 1.0);
+        assert!(
+            (pixels.x / pixels.y - 19.5 / 9.0).abs() < 1e-3,
+            "{pixels:?}"
+        );
+        assert_eq!(AspectRatio::Phone.label_for(true), "Phone");
+        assert_eq!(AspectRatio::from_label("phone"), Some(AspectRatio::Phone));
     }
 
     #[test]
