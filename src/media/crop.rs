@@ -1,7 +1,7 @@
-//! Cutting a part out of a picture, and saving it as a new file beside the original.
-//! The original file is never changed.
+//! Cutting a part out of a picture and saving it: as a new file beside the original, or in
+//! the original's place. A replaced original goes to the recycle bin where the drive has one.
 
-use std::io::{self, Write};
+use std::io::{self, Cursor, Write};
 use std::path::{Path, PathBuf};
 
 use super::MediaError;
@@ -9,10 +9,24 @@ use super::formats::Kind;
 use super::load::{self, DevelopSlot, Rendition, Source};
 use super::orientation::Orientation;
 use super::pixels::{self, Pixels};
+use super::remove::{self, Removal};
+use super::tiff::{self, TiffReader};
 
 const JPEG_QUALITY: u8 = 95;
 /// Names tried before giving up: `_crop`, `_crop2` … `_crop99`.
 const MAX_NAME_ATTEMPTS: u32 = 99;
+const EXIF_HEADER: &[u8] = b"Exif\0\0";
+const MPF_HEADER: &[u8] = b"MPF\0";
+const JFIF_MARKER: u8 = 0xE0;
+const APP1_MARKER: u8 = 0xE1;
+const APP2_MARKER: u8 = 0xE2;
+const ADOBE_MARKER: u8 = 0xEE;
+const COMMENT_MARKER: u8 = 0xFE;
+const TAG_EXIF_IFD: u16 = 0x8769;
+const TAG_PIXEL_X: u16 = 0xA002;
+const TAG_PIXEL_Y: u16 = 0xA003;
+const TYPE_SHORT: u16 = 3;
+const TYPE_LONG: u16 = 4;
 
 /// A part of a picture as shown, after orientation: each edge as a share of the side, 0 to 1.
 #[derive(Clone, Copy, PartialEq, Debug)]
@@ -121,6 +135,213 @@ pub fn save(original: &Path, pixels: &Pixels, format: Format) -> Result<PathBuf,
         }
     }
     Err(MediaError::new("every name for the cropped copy is taken"))
+}
+
+/// What became of the original when a crop took its place.
+#[derive(Clone, Copy, PartialEq, Eq, Debug)]
+pub enum Replaced {
+    /// The original is in the recycle bin.
+    Recycled,
+    /// The drive has no recycle bin: the original is gone.
+    Overwritten,
+}
+
+/// Whether a crop can be written in the place of `path`: JPEG and PNG files.
+pub fn can_overwrite(path: &Path, kind: Kind) -> bool {
+    match kind {
+        Kind::Jpeg => true,
+        Kind::Bitmap => is_png_name(path),
+        Kind::Raw | Kind::Heic => false,
+    }
+}
+
+fn is_png_name(path: &Path) -> bool {
+    path.extension()
+        .is_some_and(|extension| extension.eq_ignore_ascii_case("png"))
+}
+
+/// Writes `pixels`, decoded from `original` as `source`, in the place of `original`. A JPEG
+/// keeps the original's metadata (EXIF, XMP, colour profile), marked upright and without
+/// its EXIF thumbnail. The new file is complete on disk before the original goes.
+pub fn overwrite(
+    original: &Path,
+    kind: Kind,
+    pixels: &Pixels,
+    source: Source,
+) -> Result<Replaced, MediaError> {
+    let bytes = match source {
+        Source::Jpeg if kind == Kind::Jpeg => {
+            let encoded = pixels::encode_jpeg(pixels, JPEG_QUALITY)?;
+            with_metadata_of(&std::fs::read(original)?, &encoded, pixels.size)
+        }
+        Source::Bitmap if is_png_name(original) => encode_png(pixels)?,
+        _ => {
+            return Err(MediaError::new(
+                "only JPEG and PNG files can be overwritten; Save crop writes a new file",
+            ));
+        }
+    };
+    let mut name = original
+        .file_name()
+        .ok_or_else(|| MediaError::new("path without a file name"))?
+        .to_os_string();
+    name.push(".rawv-part");
+    let part = original.with_file_name(name);
+    let written = std::fs::File::create(&part)
+        .and_then(|mut file| file.write_all(&bytes).and_then(|()| file.sync_all()));
+    let replaced = match written.and_then(|()| remove::remove(original, false)) {
+        Ok(Removal::Recycled) => Replaced::Recycled,
+        Ok(Removal::NeedsConsent | Removal::Deleted) => Replaced::Overwritten,
+        Err(error) => {
+            let _ = std::fs::remove_file(&part);
+            return Err(error.into());
+        }
+    };
+    std::fs::rename(&part, original).map_err(|error| match replaced {
+        Replaced::Recycled => MediaError::new(format!(
+            "{error}; the original is in the recycle bin, the crop in {}",
+            part.display()
+        )),
+        Replaced::Overwritten => error.into(),
+    })?;
+    Ok(replaced)
+}
+
+/// The JPEG `encoded` with the metadata segments of the JPEG `original` put in front of its
+/// picture data, told that the picture is `size` pixels, upright and without an EXIF
+/// thumbnail. Left out: the original's JFIF header, its Adobe colour transform marker and
+/// its multi-picture index, which describe the old picture data.
+fn with_metadata_of(original: &[u8], encoded: &[u8], size: [u32; 2]) -> Vec<u8> {
+    let kept: Vec<&[u8]> = segments(original)
+        .into_iter()
+        .filter(|segment| {
+            let (marker, body) = (segment[1], &segment[4..]);
+            marker != JFIF_MARKER
+                && marker != ADOBE_MARKER
+                && !(marker == APP2_MARKER && body.starts_with(MPF_HEADER))
+        })
+        .collect();
+    let own = segments(encoded);
+    let picture_at = 2 + own.iter().map(|segment| segment.len()).sum::<usize>();
+    let jfif = own.first().filter(|segment| segment[1] == JFIF_MARKER);
+    let mut out = Vec::with_capacity(encoded.len() + kept.iter().map(|s| s.len()).sum::<usize>());
+    out.extend_from_slice(&encoded[..2]);
+    out.extend_from_slice(jfif.copied().unwrap_or_default());
+    for segment in kept {
+        let start = out.len();
+        out.extend_from_slice(segment);
+        let body = &mut out[start + 4..];
+        if segment[1] == APP1_MARKER && body.starts_with(EXIF_HEADER) {
+            upright_exif(&mut body[EXIF_HEADER.len()..], size);
+        } else if segment[1] == APP1_MARKER {
+            upright_xmp(body);
+        }
+    }
+    out.extend_from_slice(&encoded[picture_at..]);
+    out
+}
+
+/// The metadata segments at the start of a JPEG, each whole with its marker and length:
+/// the application segments and comments before the first other segment.
+fn segments(data: &[u8]) -> Vec<&[u8]> {
+    let mut found = Vec::new();
+    if !data.starts_with(&[0xFF, 0xD8]) {
+        return found;
+    }
+    let mut pos = 2;
+    while pos + 4 <= data.len() && data[pos] == 0xFF {
+        let marker = data[pos + 1];
+        if !((0xE0..=0xEF).contains(&marker) || marker == COMMENT_MARKER) {
+            break;
+        }
+        let length = usize::from(u16::from_be_bytes([data[pos + 2], data[pos + 3]]));
+        let end = pos + 2 + length;
+        if length < 2 || end > data.len() {
+            break;
+        }
+        found.push(&data[pos..end]);
+        pos = end;
+    }
+    found
+}
+
+/// Tells the EXIF data `tiff` (from its TIFF header on) that the picture is upright and
+/// `size` pixels, and unlinks its thumbnail. Data it cannot read is left as it is.
+fn upright_exif(tiff: &mut [u8], size: [u32; 2]) {
+    for (pos, bytes) in exif_writes(tiff, size).unwrap_or_default() {
+        if let Some(target) = tiff.get_mut(pos..pos + bytes.len()) {
+            target.copy_from_slice(&bytes);
+        }
+    }
+}
+
+/// The bytes to change in the EXIF data `tiff`: where, and what to put there.
+fn exif_writes(tiff: &[u8], size: [u32; 2]) -> Option<Vec<(usize, Vec<u8>)>> {
+    let (mut reader, first) = TiffReader::open(Cursor::new(tiff), 0).ok()?;
+    let big_endian = reader.big_endian();
+    let short = |value: u16| {
+        if big_endian {
+            value.to_be_bytes().to_vec()
+        } else {
+            value.to_le_bytes().to_vec()
+        }
+    };
+    let long = |value: u32| {
+        if big_endian {
+            value.to_be_bytes().to_vec()
+        } else {
+            value.to_le_bytes().to_vec()
+        }
+    };
+    let (entries, _) = reader.read_ifd(first).ok()?;
+    let next_at = first as usize + 2 + entries.len() * 12;
+    let mut writes = vec![(next_at, vec![0; 4])];
+    if let Some(entry) = tiff::find(&entries, tiff::TAG_ORIENTATION) {
+        writes.push((
+            entry.value_pos as usize,
+            short(Orientation::NORMAL.to_exif()),
+        ));
+    }
+    let exif_ifd = tiff::find(&entries, TAG_EXIF_IFD).and_then(|entry| reader.scalar(entry));
+    if let Some((exif_entries, _)) = exif_ifd.and_then(|offset| reader.read_ifd(offset).ok()) {
+        for (tag, value) in [(TAG_PIXEL_X, size[0]), (TAG_PIXEL_Y, size[1])] {
+            let Some(entry) = tiff::find(&exif_entries, tag) else {
+                continue;
+            };
+            let bytes = match entry.typ {
+                TYPE_SHORT => u16::try_from(value).ok().map(short),
+                TYPE_LONG => Some(long(value)),
+                _ => None,
+            };
+            if let Some(bytes) = bytes {
+                writes.push((entry.value_pos as usize, bytes));
+            }
+        }
+    }
+    Some(writes)
+}
+
+/// Sets every orientation the XMP packet in `body` states to upright, keeping its length.
+fn upright_xmp(body: &mut [u8]) {
+    const NAME: &[u8] = b"tiff:Orientation";
+    let mut from = 0;
+    while let Some(found) = body[from..]
+        .windows(NAME.len())
+        .position(|window| window == NAME)
+    {
+        let after = from + found + NAME.len();
+        let value_at = match body.get(after..after + 2) {
+            Some([b'=', b'"' | b'\'']) => after + 2,
+            Some([b'>', _]) => after + 1,
+            _ => after,
+        };
+        if body.get(value_at).is_some_and(u8::is_ascii_digit)
+            && !body.get(value_at + 1).is_some_and(u8::is_ascii_digit)
+        {
+            body[value_at] = b'1';
+        }
+        from = after;
+    }
 }
 
 /// The name of the `attempt`th try at a free name for a cropped copy of `original`.
@@ -285,5 +506,53 @@ mod tests {
         let mut pixel = [50, 100, 0, 128];
         unpremultiply(&mut pixel);
         assert_eq!(pixel, [100, 199, 0, 128]);
+    }
+
+    #[test]
+    fn an_overwriting_jpeg_keeps_the_metadata_upright_and_without_thumbnail() {
+        use crate::media::pixels::test_support::gradient_jpeg;
+        use crate::media::probe::probe_jpeg;
+        use crate::media::probe::test_support::jpeg_with_exif;
+        for big_endian in [false, true] {
+            let original = jpeg_with_exif(6, big_endian, &[0x55; 600]);
+            assert_eq!(probe_jpeg(&original).embedded.len(), 1);
+            let encoded = gradient_jpeg(64, 40);
+            let written = with_metadata_of(&original, &encoded, [64, 40]);
+            let probe = probe_jpeg(&written);
+            assert_eq!(probe.orientation, Orientation::NORMAL);
+            assert!(probe.slot.is_some(), "the orientation tag is kept");
+            assert!(probe.embedded.is_empty(), "the old thumbnail is unlinked");
+            assert_eq!(probe.shot.make.as_deref(), Some("TestCam"));
+            assert_eq!(probe.pixel_size, Some([64, 40]));
+            let decoded = image::load_from_memory(&written).expect("decodes");
+            assert_eq!((decoded.width(), decoded.height()), (64, 40));
+        }
+    }
+
+    #[test]
+    fn a_jpeg_without_metadata_stays_as_encoded() {
+        let encoded = crate::media::pixels::test_support::gradient_jpeg(8, 8);
+        let plain = [0xFF, 0xD8, 0xFF, 0xD9];
+        assert_eq!(with_metadata_of(&plain, &encoded, [8, 8]), encoded);
+    }
+
+    #[test]
+    fn xmp_orientations_are_set_upright() {
+        let mut packet =
+            b"<x tiff:Orientation=\"6\" a='1'/><tiff:Orientation>8</tiff:Orientation> tiff:Orientation='3'".to_vec();
+        upright_xmp(&mut packet);
+        assert_eq!(
+            packet,
+            b"<x tiff:Orientation=\"1\" a='1'/><tiff:Orientation>1</tiff:Orientation> tiff:Orientation='1'"
+        );
+    }
+
+    #[test]
+    fn only_jpeg_and_png_files_are_overwritten() {
+        assert!(can_overwrite(Path::new("a.JPG"), Kind::Jpeg));
+        assert!(can_overwrite(Path::new("a.Png"), Kind::Bitmap));
+        assert!(!can_overwrite(Path::new("a.webp"), Kind::Bitmap));
+        assert!(!can_overwrite(Path::new("a.ARW"), Kind::Raw));
+        assert!(!can_overwrite(Path::new("a.heic"), Kind::Heic));
     }
 }

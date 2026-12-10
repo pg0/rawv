@@ -1,11 +1,11 @@
 //! Work on photo files, done in the background one at a time and in order: rotating,
-//! rating and removing, saving a cropped copy, and reading a picture for the clipboard.
+//! rating and removing, saving a crop, and reading a picture for the clipboard.
 
 use std::path::PathBuf;
 use std::sync::mpsc::{self, Receiver, Sender};
 
 use crate::library::listing::ImageEntry;
-use crate::media::crop::{self, Area, Format};
+use crate::media::crop::{self, Area, Format, Replaced};
 use crate::media::developed::DevelopedCache;
 use crate::media::load::{DevelopSlot, Rendition};
 use crate::media::orientation::Orientation;
@@ -36,6 +36,8 @@ pub enum Job {
     },
     /// Writes the part of the picture as a new file beside the original.
     SaveCrop(Cut),
+    /// Writes the part of the picture in the place of the original.
+    Overwrite(Cut),
     /// Reads the part of the picture for the clipboard.
     Copy(Cut),
 }
@@ -45,6 +47,11 @@ pub enum Outcome {
     Rated(RateOutcome),
     Removed(Removal),
     CropSaved(PathBuf),
+    /// The file now holds the crop; `entry` describes it as it is now.
+    Overwritten {
+        entry: ImageEntry,
+        original: Replaced,
+    },
     /// Upright pixels, ready for the clipboard.
     Picture(Pixels),
 }
@@ -141,6 +148,12 @@ fn run(
             let (pixels, source) = render(cut)?;
             let saved = crop::save(path, &pixels, Format::for_source(source))?;
             Ok(Outcome::CropSaved(saved))
+        }
+        Job::Overwrite(cut) => {
+            let (pixels, source) = render(cut)?;
+            let original = crop::overwrite(path, entry.kind, &pixels, source)?;
+            let entry = ImageEntry::from_path(path)?;
+            Ok(Outcome::Overwritten { entry, original })
         }
         Job::Copy(cut) => Ok(Outcome::Picture(render(cut)?.0)),
     }

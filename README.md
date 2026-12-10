@@ -10,8 +10,9 @@ A fast, minimal photo and RAW viewer for Windows. One executable, no installer.
 - **Drag out**: drag an image from the gallery into another program or the browser.
 - **Rate, reject, rotate, delete**: stars and the reject mark are saved inside the photo file,
   rotation rewrites the EXIF orientation only, Delete moves the file to the recycle bin.
-- **Crop**: drag over the picture, pick a shape (free, original, 1:1, 3:2, 4:3, 5:4, 16:9),
-  crop, and save the result as a new file beside the original.
+- **Crop**: drag over the picture, pick a shape (free, original, 1:1, 3:2, 4:3, 5:4, 16:9;
+  click a shape again to turn it, 16:9 to 9:16), crop, then Save over the original or Save
+  crop as a new file beside it.
 - **Copy**: right-click the picture to copy it, its path or its file name.
 
 Reads JPEG, HEIC, PNG, WebP, GIF, BMP, TIFF and the RAW formats `rawler` decodes (ARW, DNG, CR2,
@@ -56,7 +57,8 @@ rawv --fullscreen ...
 | `1`-`5`, `0`, `X` | rate, remove the rating, reject |
 | `R`, `L`, `U` | rotate right, left, 180° |
 | `Delete` | move to the recycle bin |
-| Drag, `C`, `Ctrl+S` | mark an area (Shift+drag when zoomed in), crop to it, save the crop |
+| Drag, `C` | mark an area (Shift+drag when zoomed in), crop to it |
+| `Ctrl+S`, `Ctrl+Shift+S` | Save: the crop replaces the original (JPEG, PNG); Save crop: a new file |
 | `Ctrl+C`, `Ctrl+Shift+C`, right click | copy the image (or the marked part), its path; copy menu |
 | `P` | RAW: camera preview / automatic / always full size |
 | `N`, `T`, `S`, `A` | gallery: nested folders, thumbnail size, sort order, expand all |
@@ -71,9 +73,11 @@ rawv --fullscreen ...
   file without a rating field grows by about 3 KB the first time it is rated.
 - A network share has no recycle bin: there, Delete asks first and then deletes for good.
 - HEIC and HEIF (iPhone photos) are shown, but take no rating and rotate for the session only.
-- A crop never changes the original: it is saved as `<name>_crop.jpg` beside it (`_crop2`
-  and so on when taken), as PNG for PNG and other lossless files. Leaving a crop unsaved asks
-  first. The copy carries no EXIF data.
+- Save crop writes `<name>_crop.jpg` beside the original (`_crop2` and so on when taken),
+  as PNG for PNG and other lossless files; the copy carries no EXIF data. Save replaces a
+  JPEG or PNG with its crop and moves the original to the recycle bin; a JPEG keeps its EXIF
+  and XMP data. On a network share there is no recycle bin and the original is gone. Leaving
+  a crop unsaved asks first.
 - Not supported: AVIF, JPEG XL, colour management, lens corrections for developed RAW.
 
 ## Build

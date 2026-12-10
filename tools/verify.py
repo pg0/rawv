@@ -740,7 +740,7 @@ def picture_difference(saved, expected):
 
 def crop(session):
     try:
-        from PIL import Image, ImageOps
+        from PIL import ExifTags, Image, ImageOps
     except ImportError:
         print("        skipped: needs pillow to compare the saved pictures")
         return
@@ -748,7 +748,7 @@ def crop(session):
     original_bytes = jpeg.read_bytes()
     states = session.run(jpeg, [
         LANDSCAPE_DRAG, "dump", "crop-ratio:3:2", "dump", f"click:{CROP_BUTTON}", "dump",
-        "key:ctrl+S", "dump", "next", "dump", "quit",
+        "key:ctrl+shift+S", "dump", "next", "dump", "quit",
     ])
     check("crop: five state dumps", len(states) == 5, f"got {len(states)}")
     if len(states) != 5:
@@ -767,7 +767,7 @@ def crop(session):
           cropped["crop"]["applied"] is not None and cropped["crop"]["selection"] is None and pixels is not None
           and abs(pixels[2] / pixels[3] - 1.5) < 0.01, str(cropped["crop"]))
     copy = session.photos / "IMG_0001_crop.JPG"
-    check("crop: Ctrl+S saves the crop beside the original",
+    check("crop: Ctrl+Shift+S saves the crop beside the original",
           saved["crop"]["saved"] is True and copy.exists() and "IMG_0001_crop.JPG" in (states[3]["toast"] or ""),
           str(states[3]["toast"]))
     check("crop: a saved crop lets the viewer step on without asking",
@@ -845,10 +845,80 @@ def crop(session):
         check("crop: a RAW file's crop is saved as a JPEG",
               size is not None and pixels is not None and size == (pixels[2], pixels[3]), f"{size} vs {pixels}")
     png = session.photos / "graphic.png"
-    states = session.run(png, ["drag:400,300,900,600", "key:ctrl+S", "dump", "quit"])
+    states = session.run(png, ["drag:400,300,900,600", "key:ctrl+shift+S", "dump", "quit"])
     png_copy = session.photos / "graphic_crop.png"
     check("crop: a PNG's crop is saved as a PNG",
           png_copy.exists() and Image.open(png_copy).format == "PNG", str(states and states[-1]["toast"]))
+
+    # Clicking the chosen shape again stands it on its side, and the drag then keeps to that.
+    states = session.run(jpeg, [
+        LANDSCAPE_DRAG, "crop-ratio:16:9", "dump", "crop-ratio:16:9", "dump", "escape",
+        "drag:300,200,700,300", "dump", "crop-ratio:16:9", "dump", "quit",
+    ])
+    check("crop: four state dumps when turning the shape", len(states) == 4, f"got {len(states)}")
+    if len(states) == 4:
+        def shape(state):
+            crop_state = state["viewer"]["crop"]
+            area = crop_state["selection"]
+            return crop_state["ratio"], area and (area[2] - area[0]) * 6000 / ((area[3] - area[1]) * 4000)
+        shapes = [shape(state) for state in states]
+        check("crop: 16:9 marks a wide area", shapes[0][0] == "16:9" and abs(shapes[0][1] - 16 / 9) < 0.01, str(shapes[0]))
+        check("crop: clicking 16:9 again makes it 9:16", shapes[1][0] == "9:16" and abs(shapes[1][1] - 9 / 16) < 0.01,
+              str(shapes[1]))
+        check("crop: a wide drag keeps to 9:16 once chosen", shapes[2][0] == "9:16" and abs(shapes[2][1] - 9 / 16) < 0.01,
+              str(shapes[2]))
+        check("crop: clicking once more turns it back to 16:9", shapes[3][0] == "16:9" and abs(shapes[3][1] - 16 / 9) < 0.01,
+              str(shapes[3]))
+
+    # Save puts the crop in the place of the original: upright, with the original's EXIF and
+    # without its old thumbnail. The original goes to the recycle bin.
+    with Image.open(turned) as source:
+        upright_before = ImageOps.exif_transpose(source)
+        upright_before.load()
+    states = session.run(turned, ["drag:600,150,900,700", "crop", "dump", "key:ctrl+S", "dump", "quit"])
+    check("crop: two state dumps when saving over the original", len(states) == 2, f"got {len(states)}")
+    if len(states) == 2:
+        cropped, saved = states
+        pixels = cropped["viewer"]["crop"]["applied_pixels"]
+        left, top, width, height = pixels
+        check("crop: Save replaces the original and says where it went",
+              saved["mode"] == "Viewer" and "IMG_0003.JPG saved" in (saved["toast"] or "") and "recycle bin" in (saved["toast"] or ""),
+              str(saved["toast"]))
+        check("crop: after Save the viewer shows the new file whole",
+              saved["viewer"]["name"] == "IMG_0003.JPG" and saved["viewer"]["crop"]["applied"] is None
+              and saved["viewer"]["size"] == [width, height] and saved["viewer"]["orientation"] == 1,
+              f'{saved["viewer"]["size"]} {saved["viewer"]["orientation"]} {saved["viewer"]["crop"]["applied"]}')
+        check("crop: nothing is left beside the replaced file",
+              not list(session.photos.glob("IMG_0003.JPG.rawv-part")))
+        with Image.open(turned) as written:
+            exif = written.getexif()
+            thumbnail_ifd = exif.get_ifd(ExifTags.IFD.IFD1)
+            difference = picture_difference(written, upright_before.crop((left, top, left + width, top + height))) \
+                if written.size == (width, height) else 255
+            check("crop: the replaced file holds the marked pixels, upright",
+                  written.size == (width, height) and difference < 3, f"{written.size} vs {(width, height)}, difference {difference:.1f}")
+            check("crop: the replaced file keeps its EXIF, upright and without the old thumbnail",
+                  exif.get(ExifTags.Base.Orientation) == 1 and exif.get(ExifTags.Base.Make) == "TestCam" and not thumbnail_ifd,
+                  f"orientation {exif.get(ExifTags.Base.Orientation)}, make {exif.get(ExifTags.Base.Make)}, thumbnail {dict(thumbnail_ifd)}")
+
+    # A RAW file cannot be replaced: Save says so and leaves the crop unsaved.
+    raw_file = session.photos / "DSC00001.ARW"
+    raw_bytes = raw_file.read_bytes()
+    states = session.run(raw_file, [LANDSCAPE_DRAG, "crop", "key:ctrl+S", "dump", "quit", "discard"])
+    check("crop: Save on a RAW file says it cannot replace it and keeps the crop unsaved",
+          len(states) == 1 and "Only JPEG and PNG" in (states[0]["toast"] or "") and states[0]["viewer"]["crop"]["saved"] is False,
+          str(states and states[0]["toast"]))
+    check("crop: the RAW file stays as it was", raw_file.read_bytes() == raw_bytes)
+
+    # A PNG is replaced by a PNG.
+    states = session.run(png, ["drag:400,300,900,600", "crop", "dump", "overwrite", "dump", "quit"])
+    if len(states) == 2:
+        pixels = states[0]["viewer"]["crop"]["applied_pixels"]
+        with Image.open(png) as written:
+            check("crop: Save replaces a PNG with a PNG of the crop",
+                  written.format == "PNG" and list(written.size) == pixels[2:], f"{written.format} {written.size} vs {pixels}")
+    else:
+        check("crop: two state dumps when replacing a PNG", False, f"got {len(states)}")
 
     # The context menu and the copy keys. A scripted run notes what it copied instead of
     # touching the clipboard of the person at the computer.

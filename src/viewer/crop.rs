@@ -48,6 +48,22 @@ impl AspectRatio {
         }
     }
 
+    /// Whether the shape can stand on its side: its sides differ.
+    pub fn turns(self) -> bool {
+        matches!(
+            self,
+            Self::ThreeTwo | Self::FourThree | Self::FiveFour | Self::SixteenNine
+        )
+    }
+
+    /// The label, its sides swapped where the shape stands upright: 16:9 becomes 9:16.
+    pub fn label_for(self, tall: bool) -> String {
+        match self.label().split_once(':') {
+            Some((wide, high)) if tall && self.turns() => format!("{high}:{wide}"),
+            _ => self.label().to_owned(),
+        }
+    }
+
     /// The ratio named like its label, in any case.
     pub fn from_label(text: &str) -> Option<Self> {
         Self::ALL
@@ -154,14 +170,22 @@ fn unit(point: Pos2) -> Pos2 {
     point.clamp(Pos2::ZERO, pos2(1.0, 1.0))
 }
 
-/// The selection a drawing drag from `anchor` to `pointer` makes, held to `ratio`.
-/// `aspect` is the shown picture's width over height, `original` the whole picture's.
-pub fn drawn(anchor: Pos2, pointer: Pos2, ratio: AspectRatio, aspect: f32, original: f32) -> Rect {
+/// The selection a drawing drag from `anchor` to `pointer` makes, held to `ratio`, upright
+/// where `tall` says so and as the drag goes where it says nothing. `aspect` is the shown
+/// picture's width over height, `original` the whole picture's.
+pub fn drawn(
+    anchor: Pos2,
+    pointer: Pos2,
+    ratio: AspectRatio,
+    tall: Option<bool>,
+    aspect: f32,
+    original: f32,
+) -> Rect {
     let anchor = unit(anchor);
     let pointer = unit(pointer);
     // In units of the picture's height: x reaches to `aspect`.
     let reach = vec2((pointer.x - anchor.x) * aspect, pointer.y - anchor.y);
-    let wide = reach.x.abs() >= reach.y.abs();
+    let wide = tall.map_or(reach.x.abs() >= reach.y.abs(), |tall| !tall);
     let Some(shape) = ratio.width_over_height(original, wide) else {
         return Rect::from_two_pos(anchor, pointer);
     };
@@ -187,7 +211,8 @@ pub fn drawn(anchor: Pos2, pointer: Pos2, ratio: AspectRatio, aspect: f32, origi
     Rect::from_two_pos(anchor, anchor + size)
 }
 
-/// `selection` reshaped to `ratio` about its centre, inside its old bounds.
+/// `selection` reshaped to `ratio` about its centre, inside its old bounds, standing as it
+/// stood.
 pub fn reshaped(selection: Rect, ratio: AspectRatio, aspect: f32, original: f32) -> Rect {
     let width = selection.width() * aspect;
     let height = selection.height();
@@ -200,6 +225,22 @@ pub fn reshaped(selection: Rect, ratio: AspectRatio, aspect: f32, original: f32)
         vec2(width, width / shape)
     };
     Rect::from_center_size(selection.center(), vec2(size.x / aspect, size.y))
+}
+
+/// Whether `selection` is higher than wide in pixels of a picture `aspect` wide over high.
+pub fn is_tall(selection: Rect, aspect: f32) -> bool {
+    selection.height() > selection.width() * aspect
+}
+
+/// `selection` stood on its other side about its centre: its width in pixels becomes its
+/// height. Made smaller where it would not fit, and kept inside the picture.
+pub fn stood_up(selection: Rect, aspect: f32) -> Rect {
+    let size = vec2(selection.height() / aspect, selection.width() * aspect);
+    let fit = (1.0 / size.x.max(f32::EPSILON))
+        .min(1.0 / size.y.max(f32::EPSILON))
+        .min(1.0);
+    let turned = Rect::from_center_size(selection.center(), size * fit);
+    moved(turned, turned.min)
 }
 
 /// `selection` moved so its top left corner is at `corner`, kept inside the picture.
@@ -267,9 +308,25 @@ pub fn paint_selection(
     }
 }
 
+/// What the bar under the picture shows.
+pub struct Bar<'a> {
+    pub ratio: AspectRatio,
+    /// Whether the chosen shape stands upright.
+    pub tall: bool,
+    pub crop: &'a Crop,
+    /// Whether a crop can take the original's place.
+    pub can_overwrite: bool,
+}
+
 /// The bar under the picture while something is marked or cut: the shapes to choose
 /// from, and the buttons that crop, save and reset.
-pub fn toolbar(ui: &Ui, bottom: f32, ratio: AspectRatio, crop: &Crop) -> Vec<Command> {
+pub fn toolbar(ui: &Ui, bottom: f32, bar: &Bar<'_>) -> Vec<Command> {
+    let Bar {
+        ratio,
+        tall,
+        crop,
+        can_overwrite,
+    } = *bar;
     let mut commands = Vec::new();
     let frame = egui::Frame::new()
         .fill(theme::OVERLAY)
@@ -291,10 +348,17 @@ pub fn toolbar(ui: &Ui, bottom: f32, ratio: AspectRatio, crop: &Crop) -> Vec<Com
                         } else {
                             theme::INK
                         };
-                        let text = RichText::new(choice.label())
+                        let chosen = choice == ratio;
+                        let text = RichText::new(choice.label_for(chosen && tall))
                             .font(theme::body(12.0))
                             .color(color);
-                        if ui.selectable_label(choice == ratio, text).clicked() {
+                        let response = ui.selectable_label(chosen, text);
+                        let response = if chosen && choice.turns() {
+                            response.on_hover_text("Click again to turn it on its side")
+                        } else {
+                            response
+                        };
+                        if response.clicked() {
                             commands.push(Command::CropRatio(choice));
                         }
                     }
@@ -309,8 +373,20 @@ pub fn toolbar(ui: &Ui, bottom: f32, ratio: AspectRatio, crop: &Crop) -> Vec<Com
                             commands.push(Command::Crop);
                         }
                     } else if crop.is_unsaved() {
-                        let tooltip = "Write the cropped picture as a new file beside the original";
-                        if theme::button(ui, "Save (Ctrl+S)", theme::ACCENT, tooltip) {
+                        let replaces = "Replace the original with the crop. \
+                            The original goes to the recycle bin where the drive has one";
+                        if can_overwrite
+                            && theme::button(ui, "Save (Ctrl+S)", theme::ACCENT, replaces)
+                        {
+                            commands.push(Command::Overwrite);
+                        }
+                        let beside = "Write the crop as a new file beside the original";
+                        let color = if can_overwrite {
+                            theme::INK
+                        } else {
+                            theme::ACCENT
+                        };
+                        if theme::button(ui, "Save crop (Ctrl+Shift+S)", color, beside) {
                             commands.push(Command::SaveCrop);
                         }
                     }
@@ -333,12 +409,26 @@ mod tests {
 
     #[test]
     fn a_free_drag_marks_the_rectangle_between_its_ends() {
-        let rect = drawn(pos2(0.6, 0.7), pos2(0.2, 0.1), AspectRatio::Free, 1.5, 1.5);
+        let rect = drawn(
+            pos2(0.6, 0.7),
+            pos2(0.2, 0.1),
+            AspectRatio::Free,
+            None,
+            1.5,
+            1.5,
+        );
         assert!(close(
             rect,
             Rect::from_min_max(pos2(0.2, 0.1), pos2(0.6, 0.7))
         ));
-        let outside = drawn(pos2(0.5, 0.5), pos2(1.4, -0.3), AspectRatio::Free, 1.5, 1.5);
+        let outside = drawn(
+            pos2(0.5, 0.5),
+            pos2(1.4, -0.3),
+            AspectRatio::Free,
+            None,
+            1.5,
+            1.5,
+        );
         assert!(close(
             outside,
             Rect::from_min_max(pos2(0.5, 0.0), pos2(1.0, 0.5))
@@ -353,6 +443,7 @@ mod tests {
             pos2(0.1, 0.1),
             pos2(0.4, 0.3),
             AspectRatio::Square,
+            None,
             aspect,
             aspect,
         );
@@ -367,6 +458,7 @@ mod tests {
             pos2(0.1, 0.1),
             pos2(0.5, 0.2),
             AspectRatio::ThreeTwo,
+            None,
             1.0,
             1.0,
         );
@@ -375,6 +467,7 @@ mod tests {
             pos2(0.1, 0.1),
             pos2(0.2, 0.5),
             AspectRatio::ThreeTwo,
+            None,
             1.0,
             1.0,
         );
@@ -383,6 +476,7 @@ mod tests {
             pos2(0.0, 0.0),
             pos2(0.1, 0.5),
             AspectRatio::Original,
+            None,
             1.5,
             1.5,
         );
@@ -395,6 +489,7 @@ mod tests {
             pos2(0.8, 0.5),
             pos2(2.0, 0.6),
             AspectRatio::SixteenNine,
+            None,
             1.0,
             1.0,
         );
@@ -404,6 +499,7 @@ mod tests {
             pos2(0.2, 0.2),
             pos2(-1.0, -1.0),
             AspectRatio::Square,
+            None,
             1.0,
             1.0,
         );
@@ -467,6 +563,56 @@ mod tests {
             pushed,
             Rect::from_min_max(pos2(0.6, 0.0), pos2(1.0, 0.2))
         ));
+    }
+
+    #[test]
+    fn a_shape_chosen_upright_holds_whichever_way_the_drag_goes() {
+        let rect = drawn(
+            pos2(0.1, 0.1),
+            pos2(0.9, 0.3),
+            AspectRatio::SixteenNine,
+            Some(true),
+            1.0,
+            1.0,
+        );
+        assert!(
+            (rect.height() / rect.width() - 16.0 / 9.0).abs() < 1e-3,
+            "{rect:?}"
+        );
+    }
+
+    #[test]
+    fn standing_up_swaps_the_sides_in_pixels_and_stays_inside() {
+        // 16:9 in pixels on a 3:2 picture, in its middle.
+        let aspect = 1.5;
+        let wide = Rect::from_center_size(pos2(0.5, 0.5), vec2(0.4, 0.4 * aspect * 9.0 / 16.0));
+        let tall = stood_up(wide, aspect);
+        assert!(is_tall(tall, aspect) && !is_tall(wide, aspect));
+        let pixels = tall.size() * vec2(aspect, 1.0);
+        assert!(
+            (pixels.y / pixels.x - 16.0 / 9.0).abs() < 1e-3,
+            "{pixels:?}"
+        );
+        assert!((tall.center() - wide.center()).length() < 1e-5);
+        // Too high to stand up whole: it shrinks and stays inside.
+        let broad = Rect::from_min_max(pos2(0.0, 0.3), pos2(1.0, 0.7));
+        let up = stood_up(broad, aspect);
+        assert!(
+            up.min.y >= -1e-6
+                && up.max.y <= 1.0 + 1e-6
+                && up.min.x >= -1e-6
+                && up.max.x <= 1.0 + 1e-6
+        );
+        let pixels = up.size() * vec2(aspect, 1.0);
+        assert!((pixels.y / pixels.x - 1.5 / 0.4).abs() < 1e-3, "{pixels:?}");
+    }
+
+    #[test]
+    fn labels_swap_their_sides_when_upright() {
+        assert_eq!(AspectRatio::SixteenNine.label_for(true), "9:16");
+        assert_eq!(AspectRatio::SixteenNine.label_for(false), "16:9");
+        assert_eq!(AspectRatio::Square.label_for(true), "1:1");
+        assert_eq!(AspectRatio::Original.label_for(true), "Original");
     }
 
     #[test]

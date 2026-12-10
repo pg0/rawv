@@ -15,6 +15,7 @@ use crate::command::{Command, Direction};
 use crate::config::WheelAction;
 use crate::draw;
 use crate::library::listing::{FileId, ImageEntry};
+use crate::media::crop as media_crop;
 use crate::media::formats::Kind;
 use crate::media::load::{RawMode, Rendition, Source};
 use crate::media::orientation::Orientation;
@@ -69,6 +70,9 @@ pub struct Viewer {
     pointer_anchor: Vec2,
     /// The shape a marked area keeps, for every image.
     ratio: AspectRatio,
+    /// Whether that shape stands upright, as chosen by clicking it again. `None`: as the
+    /// drag that marks the area goes.
+    tall: Option<bool>,
     /// The marked and cropped part of the current image.
     crop: Crop,
     /// The drag that marks or moves an area, while it lasts.
@@ -126,6 +130,7 @@ impl Viewer {
             shown_factor: 1.0,
             pointer_anchor: Vec2::ZERO,
             ratio: AspectRatio::default(),
+            tall: None,
             crop: Crop::default(),
             gesture: None,
             shown_aspect: 1.0,
@@ -278,14 +283,56 @@ impl Viewer {
         applied
     }
 
-    /// Sets the shape a marked area keeps and gives the current one that shape.
+    /// Sets the shape a marked area keeps and gives the current one that shape. The shape
+    /// already set is turned on its side instead, the marked area with it.
     pub fn set_ratio(&mut self, ratio: AspectRatio) {
-        self.ratio = ratio;
         let (shown, whole) = (self.shown_aspect, self.whole_aspect);
+        if ratio == self.ratio && ratio.turns() {
+            self.tall = Some(!self.is_tall());
+            self.crop.selection = self
+                .crop
+                .selection
+                .map(|selection| crop::stood_up(selection, shown));
+            return;
+        }
+        self.ratio = ratio;
+        self.tall = None;
         self.crop.selection = self
             .crop
             .selection
             .map(|selection| crop::reshaped(selection, ratio, shown, whole));
+    }
+
+    /// Whether the shape stands upright: as chosen, else as the marked area stands.
+    pub fn is_tall(&self) -> bool {
+        self.tall.unwrap_or_else(|| {
+            self.crop
+                .selection
+                .is_some_and(|selection| crop::is_tall(selection, self.shown_aspect))
+        })
+    }
+
+    /// The shape's label, 9:16 for 16:9 standing upright.
+    pub fn ratio_label(&self) -> String {
+        self.ratio.label_for(self.is_tall())
+    }
+
+    /// Takes `entry` in the place of the image with its path, which was written anew. Shown
+    /// now, it is shown whole and without marks.
+    pub fn replace_entry(&mut self, entry: ImageEntry) {
+        let Some(index) = self
+            .images
+            .iter()
+            .position(|image| image.id.path == entry.id.path)
+        else {
+            return;
+        };
+        let mut images = self.images.to_vec();
+        images[index] = entry;
+        self.images = Arc::from(images);
+        if index == self.index {
+            self.fresh_image();
+        }
     }
 
     /// Shows the whole picture again, without marks.
@@ -305,6 +352,13 @@ impl Viewer {
 
     pub fn mark_crop_saved(&mut self) {
         self.crop.saved = true;
+    }
+
+    /// Takes back that the crop of the image at `path` is saved, where it is still shown.
+    pub fn mark_crop_unsaved(&mut self, path: &std::path::Path) {
+        if self.current().is_some_and(|entry| entry.id.path == path) {
+            self.crop.saved = false;
+        }
     }
 
     /// Turns the marks with the picture.
@@ -534,7 +588,13 @@ impl Viewer {
                 16.0
             };
             let bottom = rect.bottom() - above_info;
-            commands.extend(crop::toolbar(ui, bottom, self.ratio, &self.crop));
+            let bar = crop::Bar {
+                ratio: self.ratio,
+                tall: self.is_tall(),
+                crop: &self.crop,
+                can_overwrite: media_crop::can_overwrite(&entry.id.path, entry.kind),
+            };
+            commands.extend(crop::toolbar(ui, bottom, &bar));
         }
         commands
     }
@@ -567,12 +627,22 @@ impl Viewer {
             let at = to_share(pointer);
             self.crop.selection = Some(match (gesture, self.crop.selection) {
                 (Gesture::Move { grab }, Some(selection)) => crop::moved(selection, at - grab),
-                (Gesture::Move { .. }, None) => {
-                    crop::drawn(at, at, self.ratio, self.shown_aspect, self.whole_aspect)
-                }
-                (Gesture::Draw { anchor }, _) => {
-                    crop::drawn(anchor, at, self.ratio, self.shown_aspect, self.whole_aspect)
-                }
+                (Gesture::Move { .. }, None) => crop::drawn(
+                    at,
+                    at,
+                    self.ratio,
+                    self.tall,
+                    self.shown_aspect,
+                    self.whole_aspect,
+                ),
+                (Gesture::Draw { anchor }, _) => crop::drawn(
+                    anchor,
+                    at,
+                    self.ratio,
+                    self.tall,
+                    self.shown_aspect,
+                    self.whole_aspect,
+                ),
             });
         }
         if !response.dragged() {

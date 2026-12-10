@@ -112,11 +112,14 @@ pub enum Command {
     Remove,
     /// Cuts the view down to the marked area.
     Crop,
-    /// Sets the shape a marked area keeps.
+    /// Sets the shape a marked area keeps. The shape already set is turned on its side.
     CropRatio(AspectRatio),
     /// Writes the cropped picture as a new file beside the original. Crops to the marked
     /// area first where there is one.
     SaveCrop,
+    /// Writes the cropped picture in the place of the original, which goes to the recycle
+    /// bin where there is one. Crops to the marked area first where there is one.
+    Overwrite,
     /// Takes the marked area and the crop away.
     ResetCrop,
     /// Puts the viewed or selected picture on the clipboard: the marked or cropped part of it.
@@ -207,7 +210,8 @@ const BINDINGS: &[Binding] = &[
     bind(NONE, Key::I, VIEWER, || Command::ToggleInfo, Some(("I", "Info line"))),
     bind(NONE, Key::Enter, VIEWER, || Command::Escape, Some(("Enter", "Back to folder"))),
     bind(NONE, Key::C, VIEWER, || Command::Crop, Some(("Drag / C", "Mark an area / crop to it"))),
-    bind(CTRL, Key::S, VIEWER, || Command::SaveCrop, Some(("Ctrl+S", "Save the crop as a new file"))),
+    bind(CTRL_SHIFT, Key::S, VIEWER, || Command::SaveCrop, Some(("Ctrl+Shift+S", "Save crop: a new file beside the original"))),
+    bind(CTRL, Key::S, VIEWER, || Command::Overwrite, Some(("Ctrl+S", "Save: the crop replaces the original (JPEG, PNG)"))),
     bind(NONE, Key::ArrowRight, GALLERY, || Command::Select(Direction::Right), Some(("Arrows", "Move selection"))),
     bind(NONE, Key::ArrowLeft, GALLERY, || Command::Select(Direction::Left), None),
     bind(NONE, Key::ArrowUp, GALLERY, || Command::Select(Direction::Up), None),
@@ -376,6 +380,7 @@ pub fn parse(text: &str) -> Option<Command> {
         ("crop", None) => Command::Crop,
         ("crop-ratio", Some(ratio)) => Command::CropRatio(AspectRatio::from_label(ratio)?),
         ("save-crop", None) => Command::SaveCrop,
+        ("overwrite", None) => Command::Overwrite,
         ("reset-crop", None) => Command::ResetCrop,
         ("copy-image", None) => Command::CopyImage,
         ("copy-path", None) => Command::CopyPath,

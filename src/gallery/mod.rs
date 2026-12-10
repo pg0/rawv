@@ -231,6 +231,28 @@ impl Gallery {
         Some((roll, index))
     }
 
+    /// Puts `entry` in the place of the image with its path, which was written anew.
+    pub fn replace_image(&mut self, entry: ImageEntry) {
+        let Some(folder) = entry.id.path.parent() else {
+            return;
+        };
+        let Some(roll) = self.rolls.iter_mut().find(|roll| roll.path == folder) else {
+            return;
+        };
+        let RollState::Ready { images, .. } = &mut roll.state else {
+            return;
+        };
+        let Some(index) = images
+            .iter()
+            .position(|image| image.id.path == entry.id.path)
+        else {
+            return;
+        };
+        let mut replaced = images.to_vec();
+        replaced[index] = entry;
+        *images = Arc::from(replaced);
+    }
+
     pub fn images_of(&self, roll: usize) -> Option<Arc<[ImageEntry]>> {
         match &self.rolls.get(roll)?.state {
             RollState::Ready { images, .. } => Some(Arc::clone(images)),

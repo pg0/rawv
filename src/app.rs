@@ -15,9 +15,10 @@ use crate::filework::{Cut, Done, FileWorker, Job, Outcome};
 use crate::gallery::{Gallery, GalleryContext, layout};
 use crate::library::lister::{ListResult, Lister};
 use crate::library::listing::{ImageEntry, SortOrder};
-use crate::media::crop::Area;
+use crate::media::crop::{self, Area, Replaced};
 use crate::media::developed::DevelopedCache;
 use crate::media::load::{RawMode, Rendition, Source};
+use crate::media::orientation::Orientation;
 use crate::media::pixels::{self, Channels};
 use crate::media::rate::RateOutcome;
 use crate::media::remove::Removal;
@@ -443,8 +444,8 @@ impl App {
         ))
     }
 
-    /// Writes the crop of the viewed image, cropping to the marked area first.
-    fn save_crop(&mut self) {
+    /// Writes the crop of the viewed image through `job`, cropping to the marked area first.
+    fn save_crop(&mut self, job: fn(Cut) -> Job) {
         let Some(viewer) = &mut self.viewer else {
             return;
         };
@@ -457,7 +458,7 @@ impl App {
             self.say("Image is still loading");
             return;
         };
-        self.files.submit(entry, Job::SaveCrop(cut));
+        self.files.submit(entry, job(cut));
         self.with_viewer(Viewer::mark_crop_saved);
     }
 
@@ -574,6 +575,20 @@ impl App {
                 );
                 self.say(format!("Crop saved as {saved}"));
             }
+            (_, Ok(Outcome::Overwritten { entry, original })) => {
+                self.say(match original {
+                    Replaced::Recycled => {
+                        format!("{name} saved \u{b7} the original is in the recycle bin")
+                    }
+                    Replaced::Overwritten => {
+                        format!("{name} saved \u{b7} the original is replaced")
+                    }
+                });
+                self.orientations
+                    .set(entry.id.path.clone(), Orientation::NORMAL);
+                self.gallery.replace_image(entry.clone());
+                self.with_viewer(|viewer| viewer.replace_entry(entry));
+            }
             (_, Ok(Outcome::Picture(pixels))) => self.copy_picture(ctx, pixels),
             (_, Ok(Outcome::Removed(removal))) => {
                 self.say(match removal {
@@ -588,7 +603,11 @@ impl App {
                 self.say(format!("Rating not saved: {error}"));
             }
             (Job::Remove { .. }, Err(error)) => self.say(format!("{name} not deleted: {error}")),
-            (Job::SaveCrop(_), Err(error)) => self.say(format!("Crop not saved: {error}")),
+            (Job::SaveCrop(_) | Job::Overwrite(_), Err(error)) => {
+                let path = &done.entry.id.path;
+                self.with_viewer(|viewer| viewer.mark_crop_unsaved(path));
+                self.say(format!("{name} \u{b7} crop not saved: {error}"));
+            }
             (Job::Copy(_), Err(error)) => self.say(format!("Image not copied: {error}")),
         }
     }
@@ -746,7 +765,19 @@ impl App {
                 }
             }
             Command::CropRatio(ratio) => self.with_viewer(|viewer| viewer.set_ratio(ratio)),
-            Command::SaveCrop => self.save_crop(),
+            Command::SaveCrop => self.save_crop(Job::SaveCrop),
+            Command::Overwrite => {
+                let fits = self
+                    .viewer
+                    .as_ref()
+                    .and_then(Viewer::current)
+                    .is_some_and(|entry| crop::can_overwrite(&entry.id.path, entry.kind));
+                if fits {
+                    self.save_crop(Job::Overwrite);
+                } else {
+                    self.say("Only JPEG and PNG files can be replaced \u{b7} Ctrl+Shift+S saves the crop as a new file");
+                }
+            }
             Command::ResetCrop => self.with_viewer(Viewer::reset_crop),
             Command::CopyImage => self.copy_image(),
             Command::CopyPath => match self.target_entry() {
@@ -762,7 +793,7 @@ impl App {
                     self.files.submit(entry, Job::Remove { permanently: true });
                 }
                 Some(Question::SaveCrop { then, .. }) => {
-                    self.save_crop();
+                    self.save_crop(Job::SaveCrop);
                     self.run(*then, ctx);
                 }
                 None => {}
@@ -1071,7 +1102,7 @@ impl App {
             .zip(shown_size)
             .map(|(applied, size)| to_area(applied).pixels(size));
         serde_json::json!({
-            "ratio": viewer.ratio().label(),
+            "ratio": viewer.ratio_label(),
             "selection": crop.marked().map(corners),
             "applied": crop.applied.map(corners),
             "applied_pixels": applied_pixels,
@@ -1341,7 +1372,7 @@ impl App {
                 "It is saved as a new file beside the original, which stays as it is.",
                 vec![
                     (
-                        "Save (Enter)",
+                        "Save crop (Enter)",
                         theme::ACCENT,
                         "Save the crop as a new file",
                         Command::Accept,

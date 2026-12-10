@@ -55,6 +55,11 @@ User-facing feature, where it lives, and the script word that triggers it
 | Info line | `Viewer::paint_info` | `info`, `I` |
 | Neighbour preloading | `Viewer::wanted`, `FullLoader` | automatic |
 | Back to gallery | `App::close_viewer` | `escape`, Esc, Enter, close button |
+| Mark an area, crop to it | `Viewer::mark`, `Viewer::apply_crop` | `drag:...`, `crop`, drag, `C`, Crop button |
+| Crop shape; the chosen one again turns it (16:9 to 9:16) | `Viewer::set_ratio`, `viewer::crop::stood_up` | `crop-ratio:16:9`, crop bar |
+| Save: the crop replaces the original (JPEG, PNG) | `Command::Overwrite`, `media::crop::overwrite` | `overwrite`, `Ctrl+S`, Save button |
+| Save crop: a new file beside the original | `Command::SaveCrop`, `media::crop::save` | `save-crop`, `Ctrl+Shift+S`, Save crop button, Enter in the question |
+| Copy the image, its path or name | `App::copy_image`, `App::copy_text` | `copy-image` `copy-path` `copy-name`, `Ctrl+C`, `Ctrl+Shift+C`, right click |
 
 ## Everywhere
 
