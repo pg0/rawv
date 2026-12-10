@@ -32,13 +32,13 @@ input of the person at the computer.
 
 ## Release
 
-The version stays 0.1.2 (`Cargo.toml`, tag `v0.1.2`) whatever changes, until the owner asks
+The version stays 0.1.3 (`Cargo.toml`, tag `v0.1.3`) whatever changes, until the owner asks
 for a new release; then both change together and a new GitHub release is made. A release is `dist/rawv-windows-x64.zip` with both executables and the
 README, attached to the GitHub release:
 
 ```
 cargo build --release && python tools/package.py      # writes dist/rawv-windows-x64.zip
-gh release upload v0.1.2 dist/rawv-windows-x64.zip --clobber
+gh release upload v0.1.3 dist/rawv-windows-x64.zip --clobber
 ```
 
 The executables link the C runtime statically (`.cargo/config.toml`) and need nothing installed.
