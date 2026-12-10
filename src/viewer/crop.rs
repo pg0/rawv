@@ -50,10 +50,17 @@ impl AspectRatio {
 
     /// Whether the shape can stand on its side: its sides differ.
     pub fn turns(self) -> bool {
-        matches!(
-            self,
-            Self::ThreeTwo | Self::FourThree | Self::FiveFour | Self::SixteenNine
-        )
+        !matches!(self, Self::Free | Self::Square)
+    }
+
+    /// Whether the shape lies on its side: as `tall` says, else as the drag goes
+    /// (`drag_wide`). The picture's own shape stands as the picture does unless turned.
+    fn lies(self, tall: Option<bool>, drag_wide: bool, original: f32) -> bool {
+        let as_is = match self {
+            Self::Original => original >= 1.0,
+            _ => drag_wide,
+        };
+        tall.map_or(as_is, |tall| !tall)
     }
 
     /// The label, its sides swapped where the shape stands upright: 16:9 becomes 9:16.
@@ -71,12 +78,12 @@ impl AspectRatio {
             .find(|ratio| ratio.label().eq_ignore_ascii_case(text.trim()))
     }
 
-    /// Width over height in pixels, upright or on its side as `wide` asks. The picture's
-    /// own shape is kept as it is. `None` for a free shape.
+    /// Width over height in pixels, upright or on its side as `wide` asks. `None` for a
+    /// free shape.
     fn width_over_height(self, original: f32, wide: bool) -> Option<f32> {
         let landscape = match self {
             Self::Free => return None,
-            Self::Original => return Some(original),
+            Self::Original => original.max(1.0 / original.max(f32::EPSILON)),
             Self::Square => 1.0,
             Self::ThreeTwo => 1.5,
             Self::FourThree => 4.0 / 3.0,
@@ -185,7 +192,7 @@ pub fn drawn(
     let pointer = unit(pointer);
     // In units of the picture's height: x reaches to `aspect`.
     let reach = vec2((pointer.x - anchor.x) * aspect, pointer.y - anchor.y);
-    let wide = tall.map_or(reach.x.abs() >= reach.y.abs(), |tall| !tall);
+    let wide = ratio.lies(tall, reach.x.abs() >= reach.y.abs(), original);
     let Some(shape) = ratio.width_over_height(original, wide) else {
         return Rect::from_two_pos(anchor, pointer);
     };
@@ -211,12 +218,19 @@ pub fn drawn(
     Rect::from_two_pos(anchor, anchor + size)
 }
 
-/// `selection` reshaped to `ratio` about its centre, inside its old bounds, standing as it
-/// stood.
-pub fn reshaped(selection: Rect, ratio: AspectRatio, aspect: f32, original: f32) -> Rect {
+/// `selection` reshaped to `ratio` about its centre, inside its old bounds, upright where
+/// `tall` says so and standing as it stood where it says nothing.
+pub fn reshaped(
+    selection: Rect,
+    ratio: AspectRatio,
+    tall: Option<bool>,
+    aspect: f32,
+    original: f32,
+) -> Rect {
     let width = selection.width() * aspect;
     let height = selection.height();
-    let Some(shape) = ratio.width_over_height(original, width >= height) else {
+    let wide = ratio.lies(tall, width >= height, original);
+    let Some(shape) = ratio.width_over_height(original, wide) else {
         return selection;
     };
     let size = if width / height.max(f32::EPSILON) > shape {
@@ -349,17 +363,39 @@ pub fn toolbar(ui: &Ui, bottom: f32, bar: &Bar<'_>) -> Vec<Command> {
                             theme::INK
                         };
                         let chosen = choice == ratio;
-                        let text = RichText::new(choice.label_for(chosen && tall))
+                        let text = RichText::new(choice.label_for(tall))
                             .font(theme::body(12.0))
                             .color(color);
                         let response = ui.selectable_label(chosen, text);
                         let response = if chosen && choice.turns() {
-                            response.on_hover_text("Click again to turn it on its side")
+                            response.on_hover_text("Click again to turn all shapes on their side")
                         } else {
                             response
                         };
                         if response.clicked() {
                             commands.push(Command::CropRatio(choice));
+                        }
+                    }
+                    if ratio.turns() {
+                        let tooltip = if tall {
+                            "Upright \u{b7} click to lay the shapes on their side"
+                        } else {
+                            "On its side \u{b7} click to stand the shapes upright"
+                        };
+                        let response = theme::button_response(ui, "", theme::ACCENT, tooltip);
+                        let icon = if tall {
+                            vec2(10.0, 15.0)
+                        } else {
+                            vec2(15.0, 10.0)
+                        };
+                        ui.painter().rect_stroke(
+                            Rect::from_center_size(response.rect.center(), icon),
+                            1.5,
+                            Stroke::new(1.5, theme::ACCENT),
+                            egui::StrokeKind::Inside,
+                        );
+                        if response.clicked() {
+                            commands.push(Command::CropRatio(ratio));
                         }
                     }
                     ui.add_space(10.0);
@@ -512,10 +548,24 @@ mod tests {
     #[test]
     fn reshaping_fits_the_ratio_inside_the_old_selection() {
         let selection = Rect::from_min_max(pos2(0.2, 0.2), pos2(0.8, 0.4));
-        let square = reshaped(selection, AspectRatio::Square, 1.0, 1.0);
+        let square = reshaped(selection, AspectRatio::Square, None, 1.0, 1.0);
         assert!((square.width() - 0.2).abs() < 1e-5 && (square.height() - 0.2).abs() < 1e-5);
         assert!((square.center() - selection.center()).length() < 1e-6);
-        assert_eq!(reshaped(selection, AspectRatio::Free, 1.0, 1.0), selection);
+        assert_eq!(
+            reshaped(selection, AspectRatio::Free, None, 1.0, 1.0),
+            selection
+        );
+    }
+
+    #[test]
+    fn reshaping_while_turned_makes_the_area_upright() {
+        let wide = Rect::from_min_max(pos2(0.1, 0.1), pos2(0.9, 0.5));
+        let tall = reshaped(wide, AspectRatio::ThreeTwo, Some(true), 1.0, 1.0);
+        assert!(
+            (tall.height() / tall.width() - 1.5).abs() < 1e-4,
+            "{tall:?}"
+        );
+        assert!(tall.height() <= wide.height() + 1e-6);
     }
 
     #[test]
@@ -613,6 +663,48 @@ mod tests {
         assert_eq!(AspectRatio::SixteenNine.label_for(false), "16:9");
         assert_eq!(AspectRatio::Square.label_for(true), "1:1");
         assert_eq!(AspectRatio::Original.label_for(true), "Original");
+    }
+
+    #[test]
+    fn the_original_shape_stands_as_the_picture_unless_turned() {
+        // A tall drag on a 3:2 picture keeps 3:2; turned, the same drag makes it 2:3.
+        let own = drawn(
+            pos2(0.0, 0.0),
+            pos2(0.1, 0.5),
+            AspectRatio::Original,
+            None,
+            1.5,
+            1.5,
+        );
+        assert!(
+            (own.width() * 1.5 / own.height() - 1.5).abs() < 1e-4,
+            "{own:?}"
+        );
+        let turned = drawn(
+            pos2(0.0, 0.0),
+            pos2(0.1, 0.5),
+            AspectRatio::Original,
+            Some(true),
+            1.5,
+            1.5,
+        );
+        assert!(
+            (turned.height() / (turned.width() * 1.5) - 1.5).abs() < 1e-4,
+            "{turned:?}"
+        );
+        // A portrait picture's own shape stays upright.
+        let portrait = drawn(
+            pos2(0.0, 0.0),
+            pos2(0.9, 0.1),
+            AspectRatio::Original,
+            None,
+            0.75,
+            0.75,
+        );
+        assert!(
+            (portrait.width() * 0.75 / portrait.height() - 0.75).abs() < 1e-4,
+            "{portrait:?}"
+        );
     }
 
     #[test]

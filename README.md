@@ -11,7 +11,7 @@ A fast, minimal photo and RAW viewer for Windows. One executable, no installer.
 - **Rate, reject, rotate, delete**: stars and the reject mark are saved inside the photo file,
   rotation rewrites the EXIF orientation only, Delete moves the file to the recycle bin.
 - **Crop**: drag over the picture, pick a shape (free, original, 1:1, 3:2, 4:3, 5:4, 16:9;
-  click a shape again to turn it, 16:9 to 9:16), crop, then Save over the original or Save
+  click the chosen shape or the frame icon to turn all of them, 16:9 to 9:16), crop, then Save over the original or Save
   crop as a new file beside it.
 - **Copy**: right-click the picture to copy it, its path or its file name.
 

@@ -70,8 +70,8 @@ pub struct Viewer {
     pointer_anchor: Vec2,
     /// The shape a marked area keeps, for every image.
     ratio: AspectRatio,
-    /// Whether that shape stands upright, as chosen by clicking it again. `None`: as the
-    /// drag that marks the area goes.
+    /// Whether the shapes stand upright, as chosen by clicking the chosen one again. Kept
+    /// when another shape is chosen. `None`: as the drag that marks the area goes.
     tall: Option<bool>,
     /// The marked and cropped part of the current image.
     crop: Crop,
@@ -296,11 +296,11 @@ impl Viewer {
             return;
         }
         self.ratio = ratio;
-        self.tall = None;
+        let tall = self.tall;
         self.crop.selection = self
             .crop
             .selection
-            .map(|selection| crop::reshaped(selection, ratio, shown, whole));
+            .map(|selection| crop::reshaped(selection, ratio, tall, shown, whole));
     }
 
     /// Whether the shape stands upright: as chosen, else as the marked area stands.

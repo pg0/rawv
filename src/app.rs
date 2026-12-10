@@ -1103,6 +1103,7 @@ impl App {
             .map(|(applied, size)| to_area(applied).pixels(size));
         serde_json::json!({
             "ratio": viewer.ratio_label(),
+            "upright": viewer.is_tall(),
             "selection": crop.marked().map(corners),
             "applied": crop.applied.map(corners),
             "applied_pixels": applied_pixels,

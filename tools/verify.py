@@ -32,7 +32,7 @@ CLEAR_CACHES_BUTTON = "803,466"
 ARROW_KEYS_LIST = "803,379"
 NEXT_PREVIOUS_CHOICE = "747,430"
 # The crop bar while an area is marked, with the info line shown.
-CROP_BUTTON = "873,863"
+CROP_BUTTON = "890,864"
 # The context menu after a right click at CENTER.
 COPY_IMAGE_ITEM = "790,493"
 COPY_PATH_ITEM = "790,516"
@@ -853,10 +853,11 @@ def crop(session):
     # Clicking the chosen shape again stands it on its side, and the drag then keeps to that.
     states = session.run(jpeg, [
         LANDSCAPE_DRAG, "crop-ratio:16:9", "dump", "crop-ratio:16:9", "dump", "escape",
-        "drag:300,200,700,300", "dump", "crop-ratio:16:9", "dump", "quit",
+        "drag:300,200,700,300", "dump", "crop-ratio:3:2", "dump", "crop-ratio:3:2", "dump",
+        "crop-ratio:Original", "dump", "crop-ratio:Original", "dump", "quit",
     ])
-    check("crop: four state dumps when turning the shape", len(states) == 4, f"got {len(states)}")
-    if len(states) == 4:
+    check("crop: seven state dumps when turning the shape", len(states) == 7, f"got {len(states)}")
+    if len(states) == 7:
         def shape(state):
             crop_state = state["viewer"]["crop"]
             area = crop_state["selection"]
@@ -867,8 +868,15 @@ def crop(session):
               str(shapes[1]))
         check("crop: a wide drag keeps to 9:16 once chosen", shapes[2][0] == "9:16" and abs(shapes[2][1] - 9 / 16) < 0.01,
               str(shapes[2]))
-        check("crop: clicking once more turns it back to 16:9", shapes[3][0] == "16:9" and abs(shapes[3][1] - 16 / 9) < 0.01,
-              str(shapes[3]))
+        check("crop: another shape stays upright once turned: 3:2 becomes 2:3",
+              shapes[3][0] == "2:3" and abs(shapes[3][1] - 2 / 3) < 0.01, str(shapes[3]))
+        check("crop: clicking the chosen shape once more turns all back: 3:2",
+              shapes[4][0] == "3:2" and abs(shapes[4][1] - 3 / 2) < 0.01, str(shapes[4]))
+        check("crop: Original keeps the picture's shape on its side",
+              shapes[5][0] == "Original" and abs(shapes[5][1] - 3 / 2) < 0.01
+              and states[5]["viewer"]["crop"]["upright"] is False, str(shapes[5]))
+        check("crop: clicking Original again stands it upright",
+              abs(shapes[6][1] - 2 / 3) < 0.01 and states[6]["viewer"]["crop"]["upright"] is True, str(shapes[6]))
 
     # Save puts the crop in the place of the original: upright, with the original's EXIF and
     # without its old thumbnail. The original goes to the recycle bin.
