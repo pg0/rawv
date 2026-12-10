@@ -7,6 +7,7 @@ use egui::{Key, Modifiers};
 use crate::config::{ArrowAction, WheelAction};
 use crate::library::listing::SortOrder;
 use crate::media::load::RawMode;
+use crate::viewer::crop::AspectRatio;
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub enum Direction {
@@ -109,8 +110,25 @@ pub enum Command {
     ToggleFullscreen,
     /// Removes the viewed or selected image: to the recycle bin where there is one.
     Remove,
-    /// Agrees to deleting an image for good after `Remove` found no recycle bin.
-    ConfirmRemove,
+    /// Cuts the view down to the marked area.
+    Crop,
+    /// Sets the shape a marked area keeps.
+    CropRatio(AspectRatio),
+    /// Writes the cropped picture as a new file beside the original. Crops to the marked
+    /// area first where there is one.
+    SaveCrop,
+    /// Takes the marked area and the crop away.
+    ResetCrop,
+    /// Puts the viewed or selected picture on the clipboard: the marked or cropped part of it.
+    CopyImage,
+    /// Puts the full path of the viewed or selected image on the clipboard.
+    CopyPath,
+    /// Puts the file name of the viewed or selected image on the clipboard.
+    CopyName,
+    /// Answers yes to the open question: delete for good, or save the crop.
+    Accept,
+    /// Answers no to the open question: keep the file, or leave the crop unsaved.
+    Discard,
     /// Leaves the innermost thing: a question, help or settings, then viewer, then fullscreen.
     Escape,
     Quit,
@@ -161,6 +179,11 @@ const fn bind(
 
 const NONE: Modifiers = Modifiers::NONE;
 const SHIFT: Modifiers = Modifiers::SHIFT;
+const CTRL: Modifiers = Modifiers::COMMAND;
+const CTRL_SHIFT: Modifiers = Modifiers {
+    shift: true,
+    ..Modifiers::COMMAND
+};
 const GALLERY: Option<Mode> = Some(Mode::Gallery);
 const VIEWER: Option<Mode> = Some(Mode::Viewer);
 const CONFIRM: Option<Mode> = Some(Mode::Confirm);
@@ -183,6 +206,8 @@ const BINDINGS: &[Binding] = &[
     bind(NONE, Key::Slash, VIEWER, || Command::ZoomActual, Some(("/", "100 %"))),
     bind(NONE, Key::I, VIEWER, || Command::ToggleInfo, Some(("I", "Info line"))),
     bind(NONE, Key::Enter, VIEWER, || Command::Escape, Some(("Enter", "Back to folder"))),
+    bind(NONE, Key::C, VIEWER, || Command::Crop, Some(("Drag / C", "Mark an area / crop to it"))),
+    bind(CTRL, Key::S, VIEWER, || Command::SaveCrop, Some(("Ctrl+S", "Save the crop as a new file"))),
     bind(NONE, Key::ArrowRight, GALLERY, || Command::Select(Direction::Right), Some(("Arrows", "Move selection"))),
     bind(NONE, Key::ArrowLeft, GALLERY, || Command::Select(Direction::Left), None),
     bind(NONE, Key::ArrowUp, GALLERY, || Command::Select(Direction::Up), None),
@@ -217,7 +242,9 @@ const BINDINGS: &[Binding] = &[
     bind(NONE, Key::F, None, || Command::ToggleFullscreen, Some(("F / F11 / Double click", "Fullscreen"))),
     bind(NONE, Key::F11, None, || Command::ToggleFullscreen, None),
     bind(NONE, Key::Delete, None, || Command::Remove, Some(("Delete", "Move image to the recycle bin"))),
-    bind(NONE, Key::Enter, CONFIRM, || Command::ConfirmRemove, None),
+    bind(CTRL_SHIFT, Key::C, None, || Command::CopyPath, Some(("Ctrl+C / Ctrl+Shift+C", "Copy the image / its path"))),
+    bind(NONE, Key::Enter, CONFIRM, || Command::Accept, None),
+    bind(NONE, Key::N, CONFIRM, || Command::Discard, None),
     bind(NONE, Key::Escape, CONFIRM, || Command::Escape, None),
     bind(NONE, Key::O, None, || Command::OpenFolderDialog, Some(("O", "Open folder"))),
     bind(NONE, Key::Comma, None, || Command::ToggleSettings, Some((",", "Settings"))),
@@ -255,6 +282,10 @@ pub fn from_keyboard(ctx: &egui::Context, mode: Mode) -> Vec<Command> {
             .map(|binding| (binding.command)())
             .collect();
         for event in &input.events {
+            // The window turns Ctrl+C into a copy event instead of a key press.
+            if matches!(event, egui::Event::Copy) && mode.takes(None) {
+                commands.push(Command::CopyImage);
+            }
             let egui::Event::Text(typed) = event else {
                 continue;
             };
@@ -342,7 +373,15 @@ pub fn parse(text: &str) -> Option<Command> {
         ("reject", None) => Command::ToggleReject,
         ("fullscreen", None) => Command::ToggleFullscreen,
         ("remove", None) => Command::Remove,
-        ("confirm-remove", None) => Command::ConfirmRemove,
+        ("crop", None) => Command::Crop,
+        ("crop-ratio", Some(ratio)) => Command::CropRatio(AspectRatio::from_label(ratio)?),
+        ("save-crop", None) => Command::SaveCrop,
+        ("reset-crop", None) => Command::ResetCrop,
+        ("copy-image", None) => Command::CopyImage,
+        ("copy-path", None) => Command::CopyPath,
+        ("copy-name", None) => Command::CopyName,
+        ("accept", None) => Command::Accept,
+        ("discard", None) => Command::Discard,
         ("escape", None) => Command::Escape,
         ("quit", None) => Command::Quit,
         _ => return None,
@@ -364,6 +403,11 @@ mod tests {
         );
         assert_eq!(parse("rate:4"), Some(Command::Rate(4)));
         assert_eq!(parse("rate:9"), None);
+        assert_eq!(
+            parse("crop-ratio:16:9"),
+            Some(Command::CropRatio(AspectRatio::SixteenNine))
+        );
+        assert_eq!(parse("crop-ratio:7:5"), None);
         assert_eq!(parse("nonsense"), None);
         assert_eq!(parse("next:extra"), None);
     }

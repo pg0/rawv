@@ -5,7 +5,9 @@
 //! `shot:FILE.png`, and pointer input in window points: `click:X,Y`, `double-click:X,Y`,
 //! `middle-click:X,Y`, `right-click:X,Y`, `move:X,Y`, `drag:X1,Y1,X2,Y2`, `wheel:LINES`, `ctrl-wheel:LINES`.
 //! `drop:PATH` drops a file or folder onto the window. `type:TEXT` types text.
-//! `key:NAME` presses and releases a key, named as egui names it (`ArrowRight`, `PageDown`).
+//! `key:NAME` presses and releases a key, named as egui names it (`ArrowRight`, `PageDown`),
+//! with `ctrl+` and `shift+` in front for held modifiers (`key:ctrl+S`). Ctrl+C arrives as
+//! a copy event, as the window sends it.
 //! `dump:FILE` appends the app state as one JSON line, for assertions. `pause:MS` lets
 //! time pass, as a person would between two separate double clicks.
 
@@ -165,12 +167,30 @@ fn parse_step(word: &str) -> Result<Step, String> {
         },
         "type" => Step::Input(vec![vec![Event::Text(argument.trim().to_owned())]]),
         "key" => {
-            let key = egui::Key::from_name(argument.trim())
-                .ok_or_else(|| format!("unknown key in: {word}"))?;
-            Step::Input(vec![
-                vec![key_event(key, true)],
-                vec![key_event(key, false)],
-            ])
+            let mut name = argument.trim();
+            let mut modifiers = Modifiers::NONE;
+            loop {
+                let lower = name.to_ascii_lowercase();
+                if let Some(rest) = lower.strip_prefix("ctrl+") {
+                    modifiers |= Modifiers::COMMAND | Modifiers::CTRL;
+                    name = &name[name.len() - rest.len()..];
+                } else if let Some(rest) = lower.strip_prefix("shift+") {
+                    modifiers |= Modifiers::SHIFT;
+                    name = &name[name.len() - rest.len()..];
+                } else {
+                    break;
+                }
+            }
+            let key =
+                egui::Key::from_name(name).ok_or_else(|| format!("unknown key in: {word}"))?;
+            if key == egui::Key::C && modifiers == Modifiers::COMMAND | Modifiers::CTRL {
+                Step::Input(vec![vec![Event::Copy]])
+            } else {
+                Step::Input(vec![
+                    vec![key_event(key, true, modifiers)],
+                    vec![key_event(key, false, modifiers)],
+                ])
+            }
         }
         "move" => Step::Input(vec![vec![Event::PointerMoved(point()?)]]),
         "click" => Step::Input(click(point()?, PointerButton::Primary)),
@@ -233,13 +253,13 @@ impl egui::DroppedFile for ScriptedDrop {
     }
 }
 
-fn key_event(key: egui::Key, pressed: bool) -> Event {
+fn key_event(key: egui::Key, pressed: bool, modifiers: Modifiers) -> Event {
     Event::Key {
         key,
         physical_key: None,
         pressed,
         repeat: false,
-        modifiers: Modifiers::NONE,
+        modifiers,
     }
 }
 
@@ -294,6 +314,18 @@ mod tests {
             .collect();
         assert_eq!(frame_counts, [2, 1, 4]);
         assert!(Script::parse("click:10").is_err());
+        let Some(Step::Input(frames)) = Script::parse("key:ctrl+shift+C")
+            .expect("parse")
+            .steps
+            .pop_front()
+        else {
+            panic!("expected input step");
+        };
+        let held = Modifiers::COMMAND | Modifiers::CTRL | Modifiers::SHIFT;
+        assert_eq!(frames[0], [key_event(egui::Key::C, true, held)]);
+        let copy = Script::parse("key:Ctrl+C").expect("parse");
+        assert_eq!(copy.steps, [Step::Input(vec![vec![Event::Copy]])]);
+        assert!(Script::parse("key:ctrl+Nonsense").is_err());
         assert!(Script::parse("wheel:up").is_err());
         assert!(Script::parse(r"open:C:\photos").is_ok());
     }

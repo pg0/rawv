@@ -1,12 +1,15 @@
 //! Single-image view: fit, zoom, pan and stepping through a folder.
 
+pub mod crop;
 pub mod info;
 pub mod loader;
 
 use std::sync::Arc;
 
 use egui::text::{LayoutJob, TextFormat, TextWrapping};
-use egui::{Color32, Event, MouseWheelUnit, Pos2, Rect, Sense, Stroke, TextureId, Ui, Vec2, vec2};
+use egui::{
+    Color32, Event, MouseWheelUnit, Pos2, Rect, RichText, Sense, Stroke, TextureId, Ui, Vec2, vec2,
+};
 
 use crate::command::{Command, Direction};
 use crate::config::WheelAction;
@@ -21,6 +24,7 @@ use crate::orientations::Orientations;
 use crate::ratings::Ratings;
 use crate::theme;
 use crate::thumbs::service::ThumbService;
+use crop::{AspectRatio, Crop, Gesture};
 use loader::{FullLoader, LoadKey, LoadState, Loaded};
 
 const MAX_ZOOM: f32 = 16.0;
@@ -63,6 +67,15 @@ pub struct Viewer {
     /// Zoom factor used in the last frame, the base for relative zoom commands.
     shown_factor: f32,
     pointer_anchor: Vec2,
+    /// The shape a marked area keeps, for every image.
+    ratio: AspectRatio,
+    /// The marked and cropped part of the current image.
+    crop: Crop,
+    /// The drag that marks or moves an area, while it lasts.
+    gesture: Option<Gesture>,
+    /// Width over height of the shown part and of the whole picture, as of the last frame.
+    shown_aspect: f32,
+    whole_aspect: f32,
 }
 
 pub struct ViewerContext<'a> {
@@ -112,6 +125,11 @@ impl Viewer {
             wheel: 0.0,
             shown_factor: 1.0,
             pointer_anchor: Vec2::ZERO,
+            ratio: AspectRatio::default(),
+            crop: Crop::default(),
+            gesture: None,
+            shown_aspect: 1.0,
+            whole_aspect: 1.0,
         }
     }
 
@@ -198,7 +216,7 @@ impl Viewer {
         };
         self.images = images;
         self.roll = Some(roll);
-        self.zoom_fit();
+        self.fresh_image();
     }
 
     /// Takes over the list after the image at `removed` was taken out of it. The image
@@ -209,7 +227,7 @@ impl Viewer {
         }
         self.index = self.index.min(images.len().saturating_sub(1));
         self.images = images;
-        self.zoom_fit();
+        self.fresh_image();
     }
 
     /// Whether `step(delta)` would leave the image list.
@@ -232,9 +250,71 @@ impl Viewer {
         let index = index.min(self.images.len().saturating_sub(1));
         if index != self.index {
             self.index = index;
-            self.zoom = Zoom::Fit;
-            self.pan = Vec2::ZERO;
+            self.fresh_image();
         }
+    }
+
+    /// Fits the newly shown image and forgets the marks made on the one before.
+    fn fresh_image(&mut self) {
+        self.zoom_fit();
+        self.crop = Crop::default();
+        self.gesture = None;
+    }
+
+    pub fn crop(&self) -> &Crop {
+        &self.crop
+    }
+
+    pub fn ratio(&self) -> AspectRatio {
+        self.ratio
+    }
+
+    /// Cuts the view down to the marked area. False when nothing is marked.
+    pub fn apply_crop(&mut self) -> bool {
+        let applied = self.crop.apply();
+        if applied {
+            self.zoom_fit();
+        }
+        applied
+    }
+
+    /// Sets the shape a marked area keeps and gives the current one that shape.
+    pub fn set_ratio(&mut self, ratio: AspectRatio) {
+        self.ratio = ratio;
+        let (shown, whole) = (self.shown_aspect, self.whole_aspect);
+        self.crop.selection = self
+            .crop
+            .selection
+            .map(|selection| crop::reshaped(selection, ratio, shown, whole));
+    }
+
+    /// Shows the whole picture again, without marks.
+    pub fn reset_crop(&mut self) {
+        if self.crop.applied.is_some() {
+            self.zoom_fit();
+        }
+        self.crop = Crop::default();
+        self.gesture = None;
+    }
+
+    /// Takes the marked area away.
+    pub fn clear_selection(&mut self) {
+        self.gesture = None;
+        self.crop.selection = None;
+    }
+
+    pub fn mark_crop_saved(&mut self) {
+        self.crop.saved = true;
+    }
+
+    /// Turns the marks with the picture.
+    pub fn rotate_crop(&mut self, quarter_turns: u8) {
+        self.crop.rotate(quarter_turns);
+    }
+
+    /// The part of the whole picture to copy: the marked area, else what is shown.
+    pub fn copy_area(&self) -> Rect {
+        self.crop.marked().unwrap_or_else(|| self.crop.shown())
     }
 
     /// Zoom shown in the last frame, in percent of the image's pixel size.
@@ -343,9 +423,14 @@ impl Viewer {
         }
 
         let pixels_per_point = ui.ctx().pixels_per_point();
+        let shown_part = self.crop.shown();
+        let mut picture_shown = false;
         if let Some(picture) = &picture {
-            let fit = (rect.width() * pixels_per_point / picture.size.x)
-                .min(rect.height() * pixels_per_point / picture.size.y);
+            let part = picture.size * shown_part.size();
+            self.whole_aspect = picture.size.x / picture.size.y.max(1.0);
+            self.shown_aspect = part.x / part.y.max(f32::EPSILON);
+            let fit = (rect.width() * pixels_per_point / part.x)
+                .min(rect.height() * pixels_per_point / part.y);
             let factor = match (picture.full, self.zoom) {
                 (true, Zoom::Factor(factor)) => factor,
                 (true, Zoom::Fit) => fit.min(1.0),
@@ -354,8 +439,9 @@ impl Viewer {
             if picture.full {
                 self.shown_factor = factor;
             }
-            let size = picture.size * factor / pixels_per_point;
-            if response.dragged() {
+            let size = part * factor / pixels_per_point;
+            let before = Rect::from_center_size(rect.center() + self.pan, size);
+            if !self.mark(ui, &response, before) && response.dragged() {
                 self.pan += response.drag_delta();
             }
             self.slack = ((size - rect.size()) / 2.0).max(Vec2::ZERO);
@@ -368,8 +454,19 @@ impl Viewer {
                 target,
                 picture.orientation,
                 picture.content,
-                draw::WHOLE,
+                shown_part,
             );
+            if let Some(selection) = self.crop.selection {
+                // A stand-in picture does not know the image's size in pixels.
+                let marked_pixels = picture.full.then(|| {
+                    let area = crop::to_area(crop::within(shown_part, selection));
+                    let [_, _, width, height] =
+                        area.pixels([picture.size.x as u32, picture.size.y as u32]);
+                    [width, height]
+                });
+                crop::paint_selection(&painter, target, selection, marked_pixels);
+            }
+            picture_shown = true;
         } else if let LoadState::Failed(message) = &state {
             painter.text(
                 rect.center(),
@@ -389,9 +486,27 @@ impl Viewer {
         if let Some(pointer) = pointer {
             self.pointer_anchor = pointer - rect.center();
         }
+        if response.clicked() {
+            self.clear_selection();
+        }
         if response.double_clicked() {
             commands.push(Command::ToggleFullscreen);
         }
+        response.context_menu(|ui| {
+            let items = [
+                ("Copy image", "Ctrl+C", Command::CopyImage),
+                ("Copy path and file name", "Ctrl+Shift+C", Command::CopyPath),
+                ("Copy file name", "", Command::CopyName),
+            ];
+            for (label, shortcut, command) in items {
+                let button = egui::Button::new(RichText::new(label).font(theme::body(12.0)))
+                    .shortcut_text(RichText::new(shortcut).font(theme::body(11.0)));
+                if ui.add(button).clicked() {
+                    commands.push(command);
+                    ui.close();
+                }
+            }
+        });
         if response.middle_clicked() {
             self.toggle_actual();
         }
@@ -411,7 +526,64 @@ impl Viewer {
             self.paint_info(ui, rect, &entry, &state);
         }
         commands.extend(self.edge_buttons(ui, rect, pointer));
+        let marks = self.crop.selection.is_some() || self.crop.applied.is_some();
+        if picture_shown && marks {
+            let above_info = if cx.show_info {
+                INFO_HEIGHT + 8.0
+            } else {
+                16.0
+            };
+            let bottom = rect.bottom() - above_info;
+            commands.extend(crop::toolbar(ui, bottom, self.ratio, &self.crop));
+        }
         commands
+    }
+
+    /// Marks an area with a drag where the picture fits the view, anywhere with Shift held.
+    /// A drag that starts inside the marked area moves it. True while such a drag goes on.
+    fn mark(&mut self, ui: &Ui, response: &egui::Response, picture: Rect) -> bool {
+        let to_share = |point: Pos2| {
+            let share = (point - picture.min) / picture.size().max(Vec2::splat(1.0));
+            Pos2::new(share.x, share.y)
+        };
+        if response.drag_started() {
+            let (origin, shift) =
+                ui.input(|input| (input.pointer.press_origin(), input.modifiers.shift));
+            let fits = self.slack == Vec2::ZERO;
+            self.gesture = origin.filter(|_| fits || shift).map(|origin| {
+                let at = to_share(origin);
+                match self.crop.selection {
+                    Some(selection) if selection.contains(at) => Gesture::Move {
+                        grab: at - selection.min,
+                    },
+                    _ => Gesture::Draw { anchor: at },
+                }
+            });
+        }
+        let Some(gesture) = self.gesture else {
+            return false;
+        };
+        if let Some(pointer) = response.interact_pointer_pos() {
+            let at = to_share(pointer);
+            self.crop.selection = Some(match (gesture, self.crop.selection) {
+                (Gesture::Move { grab }, Some(selection)) => crop::moved(selection, at - grab),
+                (Gesture::Move { .. }, None) => {
+                    crop::drawn(at, at, self.ratio, self.shown_aspect, self.whole_aspect)
+                }
+                (Gesture::Draw { anchor }, _) => {
+                    crop::drawn(anchor, at, self.ratio, self.shown_aspect, self.whole_aspect)
+                }
+            });
+        }
+        if !response.dragged() {
+            self.gesture = None;
+            if let Some(selection) = self.crop.selection
+                && !crop::is_meaningful(selection, picture.size())
+            {
+                self.crop.selection = None;
+            }
+        }
+        true
     }
 
     /// The rating the file held when its picture or thumbnail was read.

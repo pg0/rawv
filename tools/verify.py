@@ -31,6 +31,14 @@ CLOSE_BUTTON = "1469,31"
 CLEAR_CACHES_BUTTON = "803,466"
 ARROW_KEYS_LIST = "803,379"
 NEXT_PREVIOUS_CHOICE = "747,430"
+# The crop bar while an area is marked, with the info line shown.
+CROP_BUTTON = "873,863"
+# The context menu after a right click at CENTER.
+COPY_IMAGE_ITEM = "790,493"
+COPY_PATH_ITEM = "790,516"
+COPY_NAME_ITEM = "790,539"
+# A 6000x4000 picture fitted to the window spans x 37.5..1462.5 and y 0..950.
+LANDSCAPE_DRAG = "drag:300,200,700,500"
 
 failures = []
 
@@ -452,7 +460,7 @@ def delete(session):
     check("delete: without a recycle bin it asks first", asked["confirm_remove"] == "DSC00000.ARW", str(asked["confirm_remove"]))
     check("delete: Escape keeps the file",
           kept["confirm_remove"] is None and raw.exists() and kept["rolls"][0]["images"] == 14, str(kept["rolls"][0]))
-    states = session.run(share, ["right", "remove", "confirm-remove", "dump", "quit"])
+    states = session.run(share, ["right", "remove", "accept", "dump", "quit"])
     deleted = states[0] if states else {"rolls": [{}], "selection": None, "toast": None}
     check("delete: after agreeing the file is deleted",
           not raw.exists() and deleted["rolls"][0].get("images") == 13 and deleted["selection"] == [0, 0]
@@ -723,6 +731,149 @@ def heic(session):
     check("heic: both are listed in the gallery", gallery["rolls"][0]["images"] == 2, str(gallery["rolls"][0]))
 
 
+def picture_difference(saved, expected):
+    """Mean difference per channel of two pictures of the same size, 0 to 255."""
+    from PIL import ImageChops, ImageStat
+    difference = ImageChops.difference(saved.convert("RGB"), expected.convert("RGB"))
+    return sum(ImageStat.Stat(difference).mean) / 3
+
+
+def crop(session):
+    try:
+        from PIL import Image, ImageOps
+    except ImportError:
+        print("        skipped: needs pillow to compare the saved pictures")
+        return
+    jpeg = session.photos / "IMG_0001.JPG"
+    original_bytes = jpeg.read_bytes()
+    states = session.run(jpeg, [
+        LANDSCAPE_DRAG, "dump", "crop-ratio:3:2", "dump", f"click:{CROP_BUTTON}", "dump",
+        "key:ctrl+S", "dump", "next", "dump", "quit",
+    ])
+    check("crop: five state dumps", len(states) == 5, f"got {len(states)}")
+    if len(states) != 5:
+        return
+    marked, reshaped, cropped, saved, stepped = (state["viewer"] for state in states)
+    selection = marked["crop"]["selection"]
+    expected = [262.5 / 1425, 200 / 950, 662.5 / 1425, 500 / 950]
+    check("crop: a drag over the fitted picture marks that area",
+          selection and all(abs(a - b) < 0.002 for a, b in zip(selection, expected)), str(selection))
+    shape = reshaped["crop"]["selection"]
+    width, height = (shape[2] - shape[0]) * 6000, (shape[3] - shape[1]) * 4000
+    check("crop: 3:2 reshapes the marked area to 3:2 pixels",
+          reshaped["crop"]["ratio"] == "3:2" and abs(width / height - 1.5) < 0.01, f"{width}x{height}")
+    pixels = cropped["crop"]["applied_pixels"]
+    check("crop: the Crop button cuts the view down to the marked area",
+          cropped["crop"]["applied"] is not None and cropped["crop"]["selection"] is None and pixels is not None
+          and abs(pixels[2] / pixels[3] - 1.5) < 0.01, str(cropped["crop"]))
+    copy = session.photos / "IMG_0001_crop.JPG"
+    check("crop: Ctrl+S saves the crop beside the original",
+          saved["crop"]["saved"] is True and copy.exists() and "IMG_0001_crop.JPG" in (states[3]["toast"] or ""),
+          str(states[3]["toast"]))
+    check("crop: a saved crop lets the viewer step on without asking",
+          states[4]["mode"] == "Viewer" and stepped["index"] == marked["index"] + 1 and stepped["crop"]["applied"] is None,
+          f'{states[4]["mode"]} {stepped["index"]}')
+    check("crop: the original file stays as it was", jpeg.read_bytes() == original_bytes)
+    if copy.exists() and pixels:
+        left, top, width, height = pixels
+        with Image.open(copy) as written, Image.open(jpeg) as source:
+            same_size = written.size == (width, height)
+            difference = picture_difference(written, source.crop((left, top, left + width, top + height))) if same_size else 255
+        check("crop: the saved file holds the marked pixels", same_size and difference < 3,
+              f"{written.size} vs {(width, height)}, difference {difference:.1f}")
+
+    # A picture stored on its side: the crop is of what is shown, saved upright.
+    turned = session.photos / "IMG_0003.JPG"
+    states = session.run(turned, [
+        "drag:600,150,900,700", "crop", "dump", "next", "dump", "escape", "dump",
+        "next", "accept", "dump", "quit",
+    ])
+    check("crop: four state dumps on the turned picture", len(states) == 4, f"got {len(states)}")
+    if len(states) != 4:
+        return
+    cropped, asked, cancelled, accepted = states
+    check("crop: leaving an unsaved crop asks first and stays",
+          asked["mode"] == "Confirm" and asked["save_crop_question"] == "IMG_0003.JPG"
+          and asked["viewer"]["index"] == cropped["viewer"]["index"], str(asked["save_crop_question"]))
+    check("crop: Escape cancels the question and keeps the crop",
+          cancelled["mode"] == "Viewer" and cancelled["viewer"]["crop"]["applied"] == cropped["viewer"]["crop"]["applied"]
+          and cancelled["viewer"]["index"] == cropped["viewer"]["index"])
+    turned_copy = session.photos / "IMG_0003_crop.JPG"
+    check("crop: saving in the question writes the file and goes on",
+          accepted["mode"] == "Viewer" and accepted["viewer"]["index"] == cropped["viewer"]["index"] + 1 and turned_copy.exists(),
+          f'{accepted["mode"]} {accepted["viewer"]["index"]}')
+    pixels = cropped["viewer"]["crop"]["applied_pixels"]
+    if turned_copy.exists() and pixels:
+        left, top, width, height = pixels
+        with Image.open(turned_copy) as written, Image.open(turned) as source:
+            upright = ImageOps.exif_transpose(source)
+            same_size = written.size == (width, height)
+            difference = picture_difference(written, upright.crop((left, top, left + width, top + height))) if same_size else 255
+        check("crop: a turned picture is cropped as shown and saved upright", same_size and difference < 3,
+              f"{written.size} vs {(width, height)}, difference {difference:.1f}")
+
+    # Leaving without saving, and quitting with an unsaved crop.
+    plain = session.photos / "IMG_0002.JPG"
+    copies_before = {path.name for path in session.photos.glob("*_crop*")}
+    states = session.run(plain, [
+        LANDSCAPE_DRAG, "crop", "prev", "discard", "dump",
+        "next", LANDSCAPE_DRAG, "crop", "quit", "dump", "accept",
+    ])
+    new_copies = {path.name for path in session.photos.glob("*_crop*")} - copies_before
+    check("crop: two state dumps when leaving", len(states) == 2, f"got {len(states)}")
+    if len(states) == 2:
+        check("crop: Don't save goes on", states[0]["mode"] == "Viewer" and states[0]["viewer"]["name"] != "IMG_0002.JPG",
+              str(states[0]["viewer"]["name"]))
+        check("crop: quitting with an unsaved crop asks first", states[1]["save_crop_question"] == "IMG_0002.JPG")
+    check("crop: Don't save writes nothing, saving on the way out writes before the window closes",
+          new_copies == {"IMG_0002_crop.JPG"}, str(new_copies))
+
+    # Turning the picture turns the crop with it; RAW and PNG files are saved too.
+    raw = session.photos / "DSC00000.ARW"
+    states = session.run(raw, [
+        LANDSCAPE_DRAG, "crop", "dump", "rotate-cw", "dump", "save-crop", "dump", "quit",
+    ])
+    check("crop: three state dumps on the RAW file", len(states) == 3, f"got {len(states)}")
+    if len(states) == 3:
+        before, after = states[0]["viewer"]["crop"]["applied"], states[1]["viewer"]["crop"]["applied"]
+        turned_area = before and [1 - before[3], before[0], 1 - before[1], before[2]]
+        check("crop: rotating turns the crop with the picture",
+              after and all(abs(a - b) < 1e-4 for a, b in zip(after, turned_area)), f"{before} -> {after}")
+        pixels = states[1]["viewer"]["crop"]["applied_pixels"]
+        raw_copy = session.photos / "DSC00000_crop.jpg"
+        size = Image.open(raw_copy).size if raw_copy.exists() else None
+        check("crop: a RAW file's crop is saved as a JPEG",
+              size is not None and pixels is not None and size == (pixels[2], pixels[3]), f"{size} vs {pixels}")
+    png = session.photos / "graphic.png"
+    states = session.run(png, ["drag:400,300,900,600", "key:ctrl+S", "dump", "quit"])
+    png_copy = session.photos / "graphic_crop.png"
+    check("crop: a PNG's crop is saved as a PNG",
+          png_copy.exists() and Image.open(png_copy).format == "PNG", str(states and states[-1]["toast"]))
+
+    # The context menu and the copy keys. A scripted run notes what it copied instead of
+    # touching the clipboard of the person at the computer.
+    states = session.run(jpeg, [
+        f"right-click:{CENTER}", f"click:{COPY_PATH_ITEM}", "dump",
+        f"right-click:{CENTER}", f"click:{COPY_NAME_ITEM}", "dump",
+        f"right-click:{CENTER}", f"click:{COPY_IMAGE_ITEM}", "dump",
+        f"right-click:{CENTER}", "key:Escape", "dump",
+        "key:ctrl+shift+C", "dump", LANDSCAPE_DRAG, "key:ctrl+C", "dump", "quit",
+    ])
+    check("crop: six state dumps when copying", len(states) == 6, f"got {len(states)}")
+    if len(states) != 6:
+        return
+    copied = [state["copied"] for state in states]
+    check("crop: the menu copies the path and file name", copied[0] == {"text": str(jpeg)}, str(copied[0]))
+    check("crop: the menu copies the file name", copied[1] == {"text": "IMG_0001.JPG"}, str(copied[1]))
+    check("crop: the menu copies the whole picture", copied[2] == {"image": [6000, 4000]}, str(copied[2]))
+    check("crop: Escape closes the menu and leaves the viewer open",
+          states[3]["mode"] == "Viewer" and states[3]["viewer"]["name"] == "IMG_0001.JPG", states[3]["mode"])
+    check("crop: Ctrl+Shift+C copies the path", copied[4] == {"text": str(jpeg)}, str(copied[4]))
+    marked_size = copied[5] and copied[5].get("image")
+    check("crop: Ctrl+C copies the marked part", marked_size and abs(marked_size[0] - 1684) <= 2 and abs(marked_size[1] - 1263) <= 2,
+          str(copied[5]))
+
+
 SESSIONS = {
     "gallery": gallery,
     "viewer": viewer,
@@ -740,6 +891,7 @@ SESSIONS = {
     "register": register,
     "animation": animation,
     "heic": heic,
+    "crop": crop,
 }
 
 

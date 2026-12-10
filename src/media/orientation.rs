@@ -86,6 +86,23 @@ impl Orientation {
             [su, sv]
         }
     }
+
+    /// The stored pixel shown at display pixel `display` of a picture stored at `stored` size.
+    pub fn stored_pixel(self, display: [u32; 2], stored: [u32; 2]) -> [u32; 2] {
+        let [x, y] = display;
+        let [width, height] = stored;
+        let [sx, sy] = match self.quarter_turns {
+            1 => [y, height - 1 - x],
+            2 => [width - 1 - x, height - 1 - y],
+            3 => [width - 1 - y, x],
+            _ => [x, y],
+        };
+        if self.mirrored {
+            [width - 1 - sx, sy]
+        } else {
+            [sx, sy]
+        }
+    }
 }
 
 #[cfg(test)]
@@ -130,6 +147,23 @@ mod tests {
     fn transpose_swaps_coordinates() {
         let o = Orientation::from_exif(5);
         assert_eq!(o.stored_uv([0.25, 0.75]), [0.75, 0.25]);
+    }
+
+    #[test]
+    fn stored_pixel_agrees_with_stored_uv_at_pixel_centres() {
+        let stored = [5, 3];
+        for value in 1..=8 {
+            let o = Orientation::from_exif(value);
+            let [dw, dh] = o.display_size([5.0, 3.0]).map(|side| side as u32);
+            for y in 0..dh {
+                for x in 0..dw {
+                    let centre = [(x as f32 + 0.5) / dw as f32, (y as f32 + 0.5) / dh as f32];
+                    let [u, v] = o.stored_uv(centre);
+                    let expected = [(u * 5.0) as u32, (v * 3.0) as u32];
+                    assert_eq!(o.stored_pixel([x, y], stored), expected, "exif {value}");
+                }
+            }
+        }
     }
 
     #[test]

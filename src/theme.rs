@@ -41,6 +41,30 @@ pub fn mono(size: f32) -> FontId {
     FontId::new(size, FontFamily::Monospace)
 }
 
+/// A rounded button with `text` in `color`; true when clicked.
+pub fn button(ui: &mut egui::Ui, text: &str, color: Color32, tooltip: &str) -> bool {
+    button_response(ui, text, color, tooltip).clicked()
+}
+
+pub fn button_response(
+    ui: &mut egui::Ui,
+    text: &str,
+    color: Color32,
+    tooltip: &str,
+) -> egui::Response {
+    let button = egui::Button::new(egui::RichText::new(text).size(12.0).color(color))
+        .fill(BUTTON)
+        .stroke(egui::Stroke::new(1.0, BUTTON_BORDER))
+        .corner_radius(8.0)
+        .min_size(egui::vec2(30.0, 28.0));
+    let response = ui.add(button).on_hover_text(tooltip);
+    if response.hovered() {
+        ui.painter()
+            .rect_filled(response.rect, 8.0, BUTTON_HOVER.gamma_multiply(0.3));
+    }
+    response
+}
+
 pub fn apply(ctx: &egui::Context) {
     ctx.set_fonts(fonts());
     ctx.set_theme(egui::Theme::Dark);

@@ -11,12 +11,13 @@ use egui::{
 use crate::command::{self, Command, Direction, Mode, Setting};
 use crate::config::{self, ArrowAction, Config, WheelAction, WindowGeometry};
 use crate::draw;
-use crate::filework::{Done, FileWorker, Job, Outcome};
+use crate::filework::{Cut, Done, FileWorker, Job, Outcome};
 use crate::gallery::{Gallery, GalleryContext, layout};
 use crate::library::lister::{ListResult, Lister};
 use crate::library::listing::{ImageEntry, SortOrder};
+use crate::media::crop::Area;
 use crate::media::developed::DevelopedCache;
-use crate::media::load::RawMode;
+use crate::media::load::{RawMode, Rendition, Source};
 use crate::media::pixels::{self, Channels};
 use crate::media::rate::RateOutcome;
 use crate::media::remove::Removal;
@@ -29,6 +30,7 @@ use crate::script::{Action, Script};
 use crate::theme;
 use crate::thumbs::service::ThumbService;
 use crate::thumbs::store::ThumbStore;
+use crate::viewer::crop::to_area;
 use crate::viewer::loader::{FullLoader, LoadState};
 use crate::viewer::{Viewer, ViewerContext};
 
@@ -51,6 +53,20 @@ struct Toast {
     text: String,
     /// Shown until this time; set when the toast is first drawn.
     until: Option<f64>,
+}
+
+/// A question that waits for the user's answer. Only its own keys work meanwhile.
+enum Question {
+    /// Whether to delete an image for good: its volume has no recycle bin.
+    Remove(ImageEntry),
+    /// Whether to save the crop of the viewed image before `then` leaves it.
+    SaveCrop { name: String, then: Box<Command> },
+}
+
+/// What was last put on the clipboard.
+enum Copied {
+    Text(String),
+    Image([u32; 2]),
 }
 
 struct Timing {
@@ -85,8 +101,10 @@ pub struct App {
     fullscreen: bool,
     help: bool,
     settings: bool,
-    /// The image the user is asked about deleting for good.
-    confirm_remove: Option<ImageEntry>,
+    question: Option<Question>,
+    copied: Option<Copied>,
+    /// Quit was asked for; the window closes once the file work is done.
+    quitting: bool,
     toast: Option<Toast>,
     script: Option<Script>,
     timing: Option<Timing>,
@@ -109,8 +127,8 @@ impl App {
             thumbs: ThumbService::new(store.clone(), repaint.clone()),
             lister: Lister::new(repaint.clone()),
             loader: FullLoader::new(repaint.clone(), developed.clone()),
+            files: FileWorker::new(store.clone(), developed.clone(), repaint.clone()),
             developed,
-            files: FileWorker::new(store.clone(), repaint.clone()),
             thumb_store: store,
             drag_out: None,
             handed_over: None,
@@ -123,7 +141,9 @@ impl App {
             fullscreen: startup.fullscreen,
             help: false,
             settings: false,
-            confirm_remove: None,
+            question: None,
+            copied: None,
+            quitting: false,
             toast: None,
             script: startup.script,
             timing: startup.timing.then_some(Timing {
@@ -171,7 +191,7 @@ impl App {
     }
 
     fn mode(&self) -> Mode {
-        if self.confirm_remove.is_some() {
+        if self.question.is_some() {
             Mode::Confirm
         } else if self.viewer.is_some() {
             Mode::Viewer
@@ -290,6 +310,13 @@ impl App {
             .effective(&entry.id.path, from_file)
             .rotated_cw(quarter_turns);
         self.orientations.set(entry.id.path.clone(), rotated);
+        if let Some(viewer) = &mut self.viewer
+            && viewer
+                .current()
+                .is_some_and(|current| current.id == entry.id)
+        {
+            viewer.rotate_crop(quarter_turns);
+        }
         self.files.submit(entry, Job::Rotate(rotated));
     }
 
@@ -393,6 +420,134 @@ impl App {
         }
     }
 
+    /// The viewed image and what to cut out of its picture as shown: `area` of the whole.
+    fn viewer_cut(&self, area: Rect) -> Option<(ImageEntry, Cut)> {
+        let viewer = self.viewer.as_ref()?;
+        let entry = viewer.current()?.clone();
+        let (loaded, _) = viewer.shown(&self.loader)?;
+        let rendition = match loaded.source {
+            Source::RawDeveloped => Rendition::Developed,
+            _ => Rendition::Preview,
+        };
+        let orientation = self
+            .orientations
+            .effective(&entry.id.path, loaded.orientation);
+        let area = to_area(area);
+        Some((
+            entry,
+            Cut {
+                rendition,
+                orientation,
+                area,
+            },
+        ))
+    }
+
+    /// Writes the crop of the viewed image, cropping to the marked area first.
+    fn save_crop(&mut self) {
+        let Some(viewer) = &mut self.viewer else {
+            return;
+        };
+        viewer.apply_crop();
+        let Some(area) = viewer.crop().applied else {
+            self.say("Drag over the picture to mark an area first");
+            return;
+        };
+        let Some((entry, cut)) = self.viewer_cut(area) else {
+            self.say("Image is still loading");
+            return;
+        };
+        self.files.submit(entry, Job::SaveCrop(cut));
+        self.with_viewer(Viewer::mark_crop_saved);
+    }
+
+    /// Reads the viewed picture, or the selected one in the gallery, for the clipboard.
+    fn copy_image(&mut self) {
+        let job = match &self.viewer {
+            Some(viewer) => self.viewer_cut(viewer.copy_area()),
+            None => self.gallery.selected_entry().cloned().and_then(|entry| {
+                let thumb = self.thumbs.peek(&entry.id)?;
+                let orientation = self
+                    .orientations
+                    .effective(&entry.id.path, thumb.orientation);
+                let rendition = match self.config.raw {
+                    RawMode::Developed => Rendition::Developed,
+                    RawMode::Embedded | RawMode::Auto => Rendition::Preview,
+                };
+                let area = Area::FULL;
+                Some((
+                    entry,
+                    Cut {
+                        rendition,
+                        orientation,
+                        area,
+                    },
+                ))
+            }),
+        };
+        match job {
+            Some((entry, cut)) => self.files.submit(entry, Job::Copy(cut)),
+            None => self.say("Nothing to copy yet"),
+        }
+    }
+
+    /// Puts text on the clipboard. A scripted run only notes it: the clipboard belongs to
+    /// whoever sits at the computer.
+    fn copy_text(&mut self, ctx: &egui::Context, text: String, what: &str) {
+        if self.script.is_none() {
+            ctx.copy_text(text.clone());
+        }
+        self.say(format!("{what} copied"));
+        self.copied = Some(Copied::Text(text));
+    }
+
+    fn copy_picture(&mut self, ctx: &egui::Context, pixels: pixels::Pixels) {
+        let [width, height] = pixels.size;
+        if self.script.is_none() {
+            let rgba = pixels.into_rgba();
+            let size = [width as usize, height as usize];
+            ctx.copy_image(egui::ColorImage::from_rgba_premultiplied(size, &rgba.data));
+        }
+        self.say(format!("Image copied \u{b7} {width}\u{d7}{height}"));
+        self.copied = Some(Copied::Image([width, height]));
+    }
+
+    /// Whether `command` would leave a cropped picture that is not saved yet.
+    fn leaves_unsaved_crop(&self, command: &Command) -> bool {
+        let Some(viewer) = self.viewer.as_ref().filter(|v| v.crop().is_unsaved()) else {
+            return false;
+        };
+        let steps = |delta: isize| !viewer.at_edge(delta) || self.gallery.nested;
+        match command {
+            Command::Next => steps(1),
+            Command::Prev => steps(-1),
+            Command::First => steps(-1),
+            Command::Last => steps(1),
+            Command::Arrow(direction) => {
+                self.config.arrows == ArrowAction::Step
+                    && match direction {
+                        Direction::Left | Direction::Up => steps(-1),
+                        Direction::Right | Direction::Down => steps(1),
+                    }
+            }
+            Command::Open(_)
+            | Command::OpenFolderDialog
+            | Command::OpenImage { .. }
+            | Command::Quit => true,
+            Command::Escape => !self.help && !self.settings && viewer.crop().selection.is_none(),
+            _ => false,
+        }
+    }
+
+    /// Whether the window may close now: no crop would be lost, no file work cut short.
+    fn may_close(&self) -> bool {
+        let unsaved = self
+            .viewer
+            .as_ref()
+            .is_some_and(|viewer| viewer.crop().is_unsaved());
+        !unsaved && self.files.is_idle()
+    }
+
     fn on_file_done(&mut self, done: Done, ctx: &egui::Context) {
         let name = &done.entry.name;
         match (done.job, done.result) {
@@ -410,8 +565,16 @@ impl App {
                 ));
             }
             (_, Ok(Outcome::Removed(Removal::NeedsConsent))) => {
-                self.confirm_remove = Some(done.entry);
+                self.question = Some(Question::Remove(done.entry));
             }
+            (_, Ok(Outcome::CropSaved(path))) => {
+                let saved = path.file_name().map_or_else(
+                    || path.display().to_string(),
+                    |name| name.to_string_lossy().into_owned(),
+                );
+                self.say(format!("Crop saved as {saved}"));
+            }
+            (_, Ok(Outcome::Picture(pixels))) => self.copy_picture(ctx, pixels),
             (_, Ok(Outcome::Removed(removal))) => {
                 self.say(match removal {
                     Removal::Recycled => format!("{name} \u{b7} moved to the recycle bin"),
@@ -425,6 +588,8 @@ impl App {
                 self.say(format!("Rating not saved: {error}"));
             }
             (Job::Remove { .. }, Err(error)) => self.say(format!("{name} not deleted: {error}")),
+            (Job::SaveCrop(_), Err(error)) => self.say(format!("Crop not saved: {error}")),
+            (Job::Copy(_), Err(error)) => self.say(format!("Image not copied: {error}")),
         }
     }
 
@@ -451,6 +616,26 @@ impl App {
     }
 
     fn run(&mut self, command: Command, ctx: &egui::Context) {
+        let answers = matches!(
+            command,
+            Command::Accept | Command::Discard | Command::Escape
+        );
+        if self.question.is_some() && !answers {
+            return;
+        }
+        if self.question.is_none() && self.leaves_unsaved_crop(&command) {
+            let name = self
+                .viewer
+                .as_ref()
+                .and_then(Viewer::current)
+                .map(|entry| entry.name.clone())
+                .unwrap_or_default();
+            self.question = Some(Question::SaveCrop {
+                name,
+                then: Box::new(command),
+            });
+            return;
+        }
         match command {
             Command::Open(path) => self.open(&path),
             Command::OpenFolderDialog => {
@@ -555,24 +740,59 @@ impl App {
             Command::Rate(stars) => self.rate(stars),
             Command::ToggleReject => self.toggle_reject(),
             Command::Remove => self.remove(),
-            Command::ConfirmRemove => {
-                if let Some(entry) = self.confirm_remove.take() {
-                    self.files.submit(entry, Job::Remove { permanently: true });
+            Command::Crop => {
+                if !self.viewer.as_mut().is_some_and(Viewer::apply_crop) {
+                    self.say("Drag over the picture to mark an area first");
                 }
             }
+            Command::CropRatio(ratio) => self.with_viewer(|viewer| viewer.set_ratio(ratio)),
+            Command::SaveCrop => self.save_crop(),
+            Command::ResetCrop => self.with_viewer(Viewer::reset_crop),
+            Command::CopyImage => self.copy_image(),
+            Command::CopyPath => match self.target_entry() {
+                Some(entry) => self.copy_text(ctx, entry.id.path.display().to_string(), "Path"),
+                None => self.say("Select an image first"),
+            },
+            Command::CopyName => match self.target_entry() {
+                Some(entry) => self.copy_text(ctx, entry.name, "File name"),
+                None => self.say("Select an image first"),
+            },
+            Command::Accept => match self.question.take() {
+                Some(Question::Remove(entry)) => {
+                    self.files.submit(entry, Job::Remove { permanently: true });
+                }
+                Some(Question::SaveCrop { then, .. }) => {
+                    self.save_crop();
+                    self.run(*then, ctx);
+                }
+                None => {}
+            },
+            Command::Discard => match self.question.take() {
+                Some(Question::SaveCrop { then, .. }) => {
+                    self.with_viewer(Viewer::reset_crop);
+                    self.run(*then, ctx);
+                }
+                Some(Question::Remove(_)) | None => {}
+            },
             Command::Escape => {
-                if self.confirm_remove.is_some() {
-                    self.confirm_remove = None;
+                let marked = self
+                    .viewer
+                    .as_ref()
+                    .is_some_and(|viewer| viewer.crop().selection.is_some());
+                if self.question.is_some() {
+                    self.question = None;
                 } else if self.help || self.settings {
                     self.help = false;
                     self.settings = false;
+                } else if marked {
+                    self.with_viewer(Viewer::clear_selection);
                 } else if self.viewer.is_some() {
                     self.close_viewer(ctx);
                 } else {
                     self.set_fullscreen(ctx, false);
                 }
             }
-            Command::Quit => ctx.send_viewport_cmd(ViewportCommand::Close),
+            Command::Quit => self.quitting = true,
         }
     }
 
@@ -758,6 +978,7 @@ impl App {
                 "frame": viewer.shown_frame(),
                 "orientation": orientation,
                 "rating": entry.map(|entry| self.rating_of(entry)),
+                "crop": self.crop_state(viewer),
             })
         });
         let rolls: Vec<serde_json::Value> = self
@@ -789,7 +1010,19 @@ impl App {
             "window": self.window.map(|window| (window.position, window.size, window.maximized)),
             "help": self.help,
             "settings": self.settings,
-            "confirm_remove": self.confirm_remove.as_ref().map(|entry| entry.name.clone()),
+            "confirm_remove": match &self.question {
+                Some(Question::Remove(entry)) => Some(entry.name.clone()),
+                _ => None,
+            },
+            "save_crop_question": match &self.question {
+                Some(Question::SaveCrop { name, .. }) => Some(name.clone()),
+                _ => None,
+            },
+            "copied": match &self.copied {
+                Some(Copied::Text(text)) => serde_json::json!({ "text": text }),
+                Some(Copied::Image(size)) => serde_json::json!({ "image": size }),
+                None => serde_json::Value::Null,
+            },
             "dragged_out": self.dragged_out,
             "handed_over": self.handed_over,
             "show_info": self.config.show_info,
@@ -816,6 +1049,36 @@ impl App {
         }
     }
 
+    /// The marks on the viewed picture, for scripted runs: shares of the whole picture and,
+    /// for the crop, the pixels of the picture as shown.
+    fn crop_state(&self, viewer: &Viewer) -> serde_json::Value {
+        let crop = viewer.crop();
+        let corners = |rect: Rect| [rect.min.x, rect.min.y, rect.max.x, rect.max.y];
+        let shown_size =
+            viewer
+                .current()
+                .zip(viewer.shown(&self.loader))
+                .map(|(entry, (loaded, _))| {
+                    let orientation = self
+                        .orientations
+                        .effective(&entry.id.path, loaded.orientation);
+                    let [width, height] = loaded.original_size;
+                    let size = orientation.display_size([width as f32, height as f32]);
+                    [size[0] as u32, size[1] as u32]
+                });
+        let applied_pixels = crop
+            .applied
+            .zip(shown_size)
+            .map(|(applied, size)| to_area(applied).pixels(size));
+        serde_json::json!({
+            "ratio": viewer.ratio().label(),
+            "selection": crop.marked().map(corners),
+            "applied": crop.applied.map(corners),
+            "applied_pixels": applied_pixels,
+            "saved": crop.saved,
+        })
+    }
+
     fn header(&self, ui: &mut Ui) -> Vec<Command> {
         let mut commands = Vec::new();
         let frame = egui::Frame::new()
@@ -828,7 +1091,7 @@ impl App {
             .show(ui, |ui| {
                 ui.horizontal_centered(|ui| {
                     ui.spacing_mut().item_spacing.x = 6.0;
-                    if header_button(ui, "+", theme::INK, "Open folder (O)") {
+                    if theme::button(ui, "+", theme::INK, "Open folder (O)") {
                         commands.push(Command::OpenFolderDialog);
                     }
                     ui.add_space(4.0);
@@ -836,7 +1099,7 @@ impl App {
                         commands.extend(breadcrumbs(ui, folder));
                     }
                     ui.with_layout(Layout::right_to_left(Align::Center), |ui| {
-                        if header_button(ui, "Settings", theme::INK, "Settings (,)") {
+                        if theme::button(ui, "Settings", theme::INK, "Settings (,)") {
                             commands.push(Command::ToggleSettings);
                         }
                         let all = "Expand / collapse all rolls (A)";
@@ -1052,38 +1315,79 @@ impl App {
         commands
     }
 
-    /// Asks before deleting `entry` for good.
-    fn confirm_remove_panel(&self, ctx: &egui::Context, entry: &ImageEntry) -> Vec<Command> {
+    /// Shows the open question with a button for each answer.
+    fn question_panel(&self, ctx: &egui::Context, question: &Question) -> Vec<Command> {
+        let (title, detail, answers) = match question {
+            Question::Remove(entry) => (
+                format!("Delete {} for good?", entry.name),
+                "This drive has no recycle bin. The file cannot be brought back.",
+                vec![
+                    (
+                        "Delete (Enter)",
+                        theme::ACCENT,
+                        "Delete the file",
+                        Command::Accept,
+                    ),
+                    (
+                        "Keep (Esc)",
+                        theme::INK,
+                        "Leave the file alone",
+                        Command::Escape,
+                    ),
+                ],
+            ),
+            Question::SaveCrop { name, .. } => (
+                format!("Save the crop of {name}?"),
+                "It is saved as a new file beside the original, which stays as it is.",
+                vec![
+                    (
+                        "Save (Enter)",
+                        theme::ACCENT,
+                        "Save the crop as a new file",
+                        Command::Accept,
+                    ),
+                    (
+                        "Don't save (N)",
+                        theme::INK,
+                        "Go on without saving the crop",
+                        Command::Discard,
+                    ),
+                    (
+                        "Cancel (Esc)",
+                        theme::INK,
+                        "Stay on this image",
+                        Command::Escape,
+                    ),
+                ],
+            ),
+        };
         let mut commands = Vec::new();
         let frame = egui::Frame::new()
             .fill(theme::HEADER)
             .stroke(Stroke::new(1.0, theme::BORDER))
             .corner_radius(8.0)
             .inner_margin(20.0);
-        let modal = egui::Modal::new(egui::Id::unique("confirm-remove"))
+        let modal = egui::Modal::new(egui::Id::unique("question"))
             .frame(frame)
             .backdrop_color(Color32::from_black_alpha(140))
             .show(ctx, |ui| {
                 ui.label(
-                    RichText::new(format!("Delete {} for good?", entry.name))
+                    RichText::new(title)
                         .font(theme::strong(13.0))
                         .color(theme::INK),
                 );
                 ui.add_space(6.0);
                 ui.label(
-                    RichText::new(
-                        "This drive has no recycle bin. The file cannot be brought back.",
-                    )
-                    .font(theme::body(12.0))
-                    .color(theme::MUTED),
+                    RichText::new(detail)
+                        .font(theme::body(12.0))
+                        .color(theme::MUTED),
                 );
                 ui.add_space(14.0);
                 ui.horizontal(|ui| {
-                    if header_button(ui, "Delete (Enter)", theme::ACCENT, "Delete the file") {
-                        commands.push(Command::ConfirmRemove);
-                    }
-                    if header_button(ui, "Keep (Esc)", theme::INK, "Leave the file alone") {
-                        commands.push(Command::Escape);
+                    for (label, color, tooltip, command) in answers {
+                        if theme::button(ui, label, color, tooltip) {
+                            commands.push(command);
+                        }
                     }
                 });
             });
@@ -1181,7 +1485,12 @@ impl eframe::App for App {
             self.on_file_done(done, &ctx);
         }
 
-        let mut commands = command::from_keyboard(&ctx, self.mode());
+        // While a menu or list is open, the keys are its own: Escape closes it.
+        let mut commands = if egui::Popup::is_any_open(&ctx) {
+            Vec::new()
+        } else {
+            command::from_keyboard(&ctx, self.mode())
+        };
         let dropped: Vec<PathBuf> = ctx.input(|input| {
             input
                 .raw
@@ -1239,16 +1548,23 @@ impl eframe::App for App {
         if self.settings {
             commands.extend(self.settings_panel(&ctx));
         }
-        if let Some(entry) = &self.confirm_remove {
-            commands.extend(self.confirm_remove_panel(&ctx, entry));
+        if let Some(question) = &self.question {
+            commands.extend(self.question_panel(&ctx, question));
         }
         self.paint_toast(ui);
 
+        if ctx.input(|input| input.viewport().close_requested()) && !self.may_close() {
+            ctx.send_viewport_cmd(ViewportCommand::CancelClose);
+            commands.push(Command::Quit);
+        }
         if !commands.is_empty() {
             ctx.request_repaint();
         }
         for command in commands {
             self.run(command, &ctx);
+        }
+        if self.quitting && self.files.is_idle() {
+            ctx.send_viewport_cmd(ViewportCommand::Close);
         }
         self.publish_wanted();
         self.update_title(&ctx);
@@ -1403,31 +1719,8 @@ fn header_icon_button(
     tooltip: &str,
     icon: impl FnOnce(&egui::Painter, Rect, Color32),
 ) -> bool {
-    let response = header_button_response(ui, "", color, tooltip);
+    let response = theme::button_response(ui, "", color, tooltip);
     let square = Rect::from_center_size(response.rect.center(), vec2(14.0, 14.0));
     icon(ui.painter(), square, color);
     response.clicked()
-}
-
-fn header_button(ui: &mut Ui, text: &str, color: Color32, tooltip: &str) -> bool {
-    header_button_response(ui, text, color, tooltip).clicked()
-}
-
-fn header_button_response(
-    ui: &mut Ui,
-    text: &str,
-    color: Color32,
-    tooltip: &str,
-) -> egui::Response {
-    let button = egui::Button::new(RichText::new(text).size(12.0).color(color))
-        .fill(theme::BUTTON)
-        .stroke(Stroke::new(1.0, theme::BUTTON_BORDER))
-        .corner_radius(8.0)
-        .min_size(vec2(30.0, 28.0));
-    let response = ui.add(button).on_hover_text(tooltip);
-    if response.hovered() {
-        ui.painter()
-            .rect_filled(response.rect, 8.0, theme::BUTTON_HOVER.gamma_multiply(0.3));
-    }
-    response
 }

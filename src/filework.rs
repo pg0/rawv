@@ -1,16 +1,29 @@
-//! Changes to photo files, done in the background one at a time and in order:
-//! rotating, rating and removing.
+//! Work on photo files, done in the background one at a time and in order: rotating,
+//! rating and removing, saving a cropped copy, and reading a picture for the clipboard.
 
+use std::path::PathBuf;
 use std::sync::mpsc::{self, Receiver, Sender};
 
 use crate::library::listing::ImageEntry;
+use crate::media::crop::{self, Area, Format};
+use crate::media::developed::DevelopedCache;
+use crate::media::load::{DevelopSlot, Rendition};
 use crate::media::orientation::Orientation;
+use crate::media::pixels::Pixels;
 use crate::media::rate::{self, RateOutcome};
 use crate::media::remove::{self, Removal};
 use crate::media::rotate::{self, RotateOutcome};
 use crate::media::xmp::Rating;
 use crate::repaint::Repaint;
 use crate::thumbs::store::ThumbStore;
+
+/// Which picture of a file, turned how, and which part of it.
+#[derive(Clone, Copy, Debug, PartialEq)]
+pub struct Cut {
+    pub rendition: Rendition,
+    pub orientation: Orientation,
+    pub area: Area,
+}
 
 #[derive(Clone, Copy)]
 pub enum Job {
@@ -21,12 +34,19 @@ pub enum Job {
     Remove {
         permanently: bool,
     },
+    /// Writes the part of the picture as a new file beside the original.
+    SaveCrop(Cut),
+    /// Reads the part of the picture for the clipboard.
+    Copy(Cut),
 }
 
 pub enum Outcome {
     Rotated(RotateOutcome),
     Rated(RateOutcome),
     Removed(Removal),
+    CropSaved(PathBuf),
+    /// Upright pixels, ready for the clipboard.
+    Picture(Pixels),
 }
 
 pub struct Done {
@@ -42,12 +62,13 @@ pub struct FileWorker {
 }
 
 impl FileWorker {
-    pub fn new(store: ThumbStore, repaint: Repaint) -> Self {
+    pub fn new(store: ThumbStore, developed: DevelopedCache, repaint: Repaint) -> Self {
         let (job_tx, job_rx) = mpsc::channel::<(ImageEntry, Job)>();
         let (done_tx, done_rx) = mpsc::channel();
         std::thread::spawn(move || {
             for (entry, job) in job_rx {
-                let result = run(&entry, job, &store).map_err(|error| error.to_string());
+                let result =
+                    run(&entry, job, &store, &developed).map_err(|error| error.to_string());
                 if done_tx.send(Done { entry, job, result }).is_err() {
                     return;
                 }
@@ -78,8 +99,28 @@ impl FileWorker {
     }
 }
 
-fn run(entry: &ImageEntry, job: Job, store: &ThumbStore) -> std::io::Result<Outcome> {
+fn run(
+    entry: &ImageEntry,
+    job: Job,
+    store: &ThumbStore,
+    developed: &DevelopedCache,
+) -> Result<Outcome, Box<dyn std::error::Error>> {
     let path = &entry.id.path;
+    let render = |cut: Cut| {
+        let key = entry.id.cache_key();
+        let slot = DevelopSlot {
+            cache: developed,
+            key: &key,
+        };
+        crop::render(
+            path,
+            entry.kind,
+            cut.rendition,
+            cut.orientation,
+            cut.area,
+            Some(slot),
+        )
+    };
     match job {
         Job::Rotate(orientation) => {
             let outcome = rotate::persist(path, entry.kind, orientation)?;
@@ -95,6 +136,12 @@ fn run(entry: &ImageEntry, job: Job, store: &ThumbStore) -> std::io::Result<Outc
             }
             Ok(Outcome::Rated(outcome))
         }
-        Job::Remove { permanently } => remove::remove(path, permanently).map(Outcome::Removed),
+        Job::Remove { permanently } => Ok(Outcome::Removed(remove::remove(path, permanently)?)),
+        Job::SaveCrop(cut) => {
+            let (pixels, source) = render(cut)?;
+            let saved = crop::save(path, &pixels, Format::for_source(source))?;
+            Ok(Outcome::CropSaved(saved))
+        }
+        Job::Copy(cut) => Ok(Outcome::Picture(render(cut)?.0)),
     }
 }

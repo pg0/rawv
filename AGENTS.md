@@ -1,7 +1,7 @@
 # rawv
 
-Fast, minimal photo and RAW viewer for Windows. Pure Rust, egui on OpenGL. Viewer only: the single
-edit is lossless rotation.
+Fast, minimal photo and RAW viewer for Windows. Pure Rust, egui on OpenGL. Viewer only: the
+edits are lossless rotation and a crop saved as a new file beside the original.
 
 ## Commands
 
@@ -47,13 +47,13 @@ The executables link the C runtime statically (`.cargo/config.toml`) and need no
 
 | Folder | Holds |
 |---|---|
-| `src/media/` | File reading: `probe` (TIFF/EXIF directories, one open and one head read per file), `load` (full image), `thumb`, `rotate`, `raw` (sensor data through rawler), `render` (camera colours to display pixels), `developed` (cache of developed RAW images), `pixels`, `animation` (GIF and WebP frames), `heic` (HEIC through zune-heic, pure Rust) |
+| `src/media/` | File reading: `probe` (TIFF/EXIF directories, one open and one head read per file), `load` (full image), `thumb`, `rotate`, `raw` (sensor data through rawler), `render` (camera colours to display pixels), `developed` (cache of developed RAW images), `pixels`, `animation` (GIF and WebP frames), `heic` (HEIC through zune-heic, pure Rust), `crop` (cutting a picture as shown, saving the copy) |
 | `src/library/` | Folder listing, natural sort, background lister |
 | `src/thumbs/` | Thumbnail store (redb, one local file) and worker service |
 | `src/gallery/` | Folder view: rolls, layout maths, selection |
-| `src/viewer/` | Single-image view, full-image loader, info line |
+| `src/viewer/` | Single-image view, full-image loader, info line, `crop` (marked area, aspect ratios, crop bar) |
 | `src/config.rs` | Settings kept between sessions and where data is stored |
-| `src/filework.rs` | The one thread that changes photo files: rotate, rate, remove |
+| `src/filework.rs` | The one thread that works on photo files: rotate, rate, remove, save a crop, read a picture for the clipboard |
 | `src/workers.rs` | `WantedPool`: workers pull from a "wanted" list the interface republishes each frame |
 | `src/command.rs` | Every action as a `Command`; key bindings and script words map to it |
 | `src/app.rs` | Owns all state, runs commands |
@@ -66,8 +66,11 @@ The executables link the C runtime statically (`.cargo/config.toml`) and need no
 ## Rules
 
 - Actions are `Command`s. Keys, clicks, buttons and scripts produce one and `App::run` is the
-  only place that acts on it. The exceptions are the viewer's pointer gestures (drag to pan,
-  Ctrl+wheel and middle click to zoom), which act inside `Viewer::ui`.
+  only place that acts on it. The exceptions are the viewer's pointer gestures (drag to pan
+  or to mark an area, Ctrl+wheel and middle click to zoom), which act inside `Viewer::ui`.
+- While a question is open (`app::Question`), `App::run` runs only its answers: `Accept`,
+  `Discard`, `Escape`. A command that would leave an unsaved crop opens the save question
+  first and runs after the answer.
 - Pixels stay in stored orientation. Orientation is applied when drawing (`draw::image`).
 - Background work goes through `WantedPool`: publish what is needed now, most urgent first.
   Do not queue work; a queue keeps doing what the user scrolled away from.
@@ -80,6 +83,8 @@ The executables link the C runtime statically (`.cargo/config.toml`) and need no
     (`media/rate.rs`, `media/xmp.rs`): in place where the file has an XMP packet, as a new
     segment in a JPEG, as an appended packet and first directory in Sony RAW and DNG files.
     Picture data and file times stay as they are. -1 marks a rejected picture.
+  - A crop is written as a new file beside the original (`media/crop.rs`), never over one.
+    The original is not touched.
   - Removal moves a file to the recycle bin. Where the volume has none (network shares), it
     deletes for good only after the user agreed (`media/remove.rs`). Whether there is a bin is
     checked up front: told to recycle on a network share, Windows deletes without saying so.
@@ -102,6 +107,9 @@ The executables link the C runtime statically (`.cargo/config.toml`) and need no
   TIFF-based (CR3, RAF) rotate for the session only.
 - Dragging an image out of the window is checked by `verify.py` only up to the point where
   the file is handed to the system; a scripted run does not start the system's drag.
+- A scripted run does not touch the clipboard; it records what it would have copied
+  (`copied` in the state dump). The real clipboard is checked by hand only.
+- A saved crop carries no EXIF data, and a crop of an animation keeps its first frame.
 - `verify.py` leaves one small PNG per run in the Windows recycle bin.
 - Ratings cannot be stored in PNG and other bitmap files, nor in RAW files that are neither
   Sony nor DNG and bring no XMP packet. The EXIF rating tag Windows uses (0x4746) is not
