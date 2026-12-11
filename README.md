@@ -52,7 +52,7 @@ rawv --fullscreen ...
 | Space, Page Up / Down, Ctrl+Wheel | next / previous image |
 | Arrows | move a zoomed-in image (settings: next / previous instead) |
 | Wheel, `+` `-` | zoom (`W` swaps wheel and Ctrl+wheel) |
-| `*` / `/` | fit to window / 100 % |
+| `/` / `*` | fit to window / 100 % |
 | `F`, double click | fullscreen |
 | `1`-`5`, `0`, `X` | rate, remove the rating, reject |
 | `R`, `L`, `U` | rotate right, left, 180° |

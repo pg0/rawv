@@ -206,7 +206,7 @@ const BINDINGS: &[Binding] = &[
     bind(NONE, Key::Plus, VIEWER, || Command::ZoomIn, Some(("+", "Zoom in"))),
     bind(NONE, Key::Equals, VIEWER, || Command::ZoomIn, None),
     bind(NONE, Key::Minus, VIEWER, || Command::ZoomOut, Some(("-", "Zoom out"))),
-    bind(NONE, Key::Slash, VIEWER, || Command::ZoomActual, Some(("/", "100 %"))),
+    bind(NONE, Key::Slash, VIEWER, || Command::ZoomFit, Some(("/ or Middle click", "Fit to window"))),
     bind(NONE, Key::I, VIEWER, || Command::ToggleInfo, Some(("I", "Info line"))),
     bind(NONE, Key::Enter, VIEWER, || Command::Escape, Some(("Enter", "Back to folder"))),
     bind(NONE, Key::C, VIEWER, || Command::Crop, Some(("Drag / C", "Mark an area / crop to it"))),
@@ -269,8 +269,8 @@ struct TextBinding {
 const TEXT_BINDINGS: &[TextBinding] = &[TextBinding {
     text: "*",
     mode: VIEWER,
-    command: || Command::ZoomFit,
-    help: ("* / Middle click", "Fit to window"),
+    command: || Command::ZoomActual,
+    help: ("*", "100 %"),
 }];
 
 /// Commands for the keys pressed this frame.

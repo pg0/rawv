@@ -43,7 +43,7 @@ User-facing feature, where it lives, and the script word that triggers it
 | Continue into the next folder (nested view) | `App::step_viewer`, `Viewer::enter_roll` | same as next / previous |
 | First / last | `Viewer::go_to` | `first` `last`, Home, End |
 | Zoom at pointer | `Viewer::zoom_to` | `zoom-in` `zoom-out`, `+` `-`, wheel |
-| Fit / 100 % | `Viewer::zoom_fit`, `Viewer::zoom_actual` | `zoom-fit` `zoom-actual`, `*`, `/`, middle click switches |
+| Fit / 100 % | `Viewer::zoom_fit`, `Viewer::zoom_actual` | `zoom-fit` `zoom-actual`, `/` fit, `*` 100 %, middle click switches |
 | Wheel zooms or steps | `Command::ToggleWheelAction`, `Viewer::handle_wheel` | `wheel-action`, `W` |
 | Pan | `Viewer::ui` | drag |
 | Pan with the keyboard | `Command::Arrow`, `Viewer::pan_step` | `arrow-left` `arrow-right` `arrow-up` `arrow-down`, `key:ArrowRight`, arrow keys |

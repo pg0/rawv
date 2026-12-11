@@ -161,7 +161,7 @@ def viewer(session):
         "next", "next", "next", "next", "dump", "next", "dump",
         "wheel:2", "dump", "zoom-fit", "zoom-actual", "zoom-actual", "dump",
         "drag:700,500,600,450", "dump", f"middle-click:{CENTER}", "dump",
-        "zoom-actual", "type:*", "dump",
+        "zoom-actual", "key:Slash", "dump", "type:*", "dump", "zoom-fit",
         "wheel-action", "wheel:-1", "dump", "wheel:1", "wheel-action",
         f"double-click:{CENTER}", "dump", "pause:800", f"double-click:{CENTER}", "dump",
         "info", "dump", "info",
@@ -170,10 +170,10 @@ def viewer(session):
         "escape", "dump",
         "quit",
     ])
-    check("viewer: all state dumps arrive", len(states) == 20, f"got {len(states)}")
-    if len(states) != 20:
+    check("viewer: all state dumps arrive", len(states) == 21, f"got {len(states)}")
+    if len(states) != 21:
         return
-    (opened, wheel_next, wheel_prev, png, jpeg, zoomed, actual, dragged, refit, star_fit, wheel_steps,
+    (opened, wheel_next, wheel_prev, png, jpeg, zoomed, actual, dragged, refit, slash_fit, star_actual, wheel_steps,
      full_on, full_off, info_off, help_on, help_off, last, past_last, before_first, closed) = states
     view = opened["viewer"]
     check("viewer: clicking a frame opens it", opened["mode"] == "Viewer" and view["name"] == "DSC00000.ARW", str(view))
@@ -197,8 +197,10 @@ def viewer(session):
           f"{pan_before} -> {pan_after}")
     check("viewer: middle click returns to fit", abs(refit["viewer"]["zoom_percent"] - fit) < 0.5 and refit["viewer"]["pan"] == [0, 0],
           str(refit["viewer"]))
-    check("viewer: * fits the image to the window",
-          abs(star_fit["viewer"]["zoom_percent"] - fit) < 0.5 and star_fit["viewer"]["pan"] == [0, 0], str(star_fit["viewer"]))
+    check("viewer: / fits the image to the window",
+          abs(slash_fit["viewer"]["zoom_percent"] - fit) < 0.5 and slash_fit["viewer"]["pan"] == [0, 0], str(slash_fit["viewer"]))
+    check("viewer: * zooms to 100 %",
+          abs(star_actual["viewer"]["zoom_percent"] - 100) < 0.01, str(star_actual["viewer"]["zoom_percent"]))
     check("viewer: after switching, the wheel steps through images",
           wheel_steps["wheel"] == "Step" and wheel_steps["viewer"]["index"] == 6 and abs(wheel_steps["viewer"]["zoom_percent"] - fit) < 5,
           str(wheel_steps["viewer"]))
