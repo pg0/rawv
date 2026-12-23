@@ -7,6 +7,7 @@ use serde::{Deserialize, Serialize};
 
 use super::MediaError;
 use super::animation;
+use super::develop::{Develop, Negative};
 use super::developed::DevelopedCache;
 use super::formats::{self, Kind};
 use super::heic;
@@ -14,6 +15,7 @@ use super::orientation::Orientation;
 use super::pixels::{self, Channels, Pixels};
 use super::probe::{self, MediaFile, Probe, ShotInfo};
 use super::raw;
+use super::svg;
 use super::xmp::Rating;
 
 /// Camera previews with a long edge below this many pixels count as small.
@@ -84,6 +86,7 @@ pub enum Source {
     Jpeg,
     Bitmap,
     Heic,
+    Svg,
     RawPreview,
     RawDeveloped,
 }
@@ -147,6 +150,11 @@ pub fn load_full(
                 None,
             )
         }
+        Kind::Svg => {
+            let data = svg::read(path)?;
+            let pixels = svg::decode(&data, svg::RENDER_LONG_EDGE)?;
+            (pixels, Probe::default(), Source::Svg, None)
+        }
         Kind::Raw => {
             let mut source = MediaFile::open(path)?;
             let probe = source.probe(kind);
@@ -200,6 +208,54 @@ pub fn load_full(
         delays: Vec::new(),
         later_frames: Vec::new(),
     })
+}
+
+/// A RAW file's sensor data with what goes with the pictures rendered from it.
+pub struct Film {
+    pub negative: Negative,
+    pub orientation: Orientation,
+    pub shot: ShotInfo,
+    pub rating: Rating,
+}
+
+/// Demosaics the RAW file at `path` to render it with the user's settings. `None` for
+/// sensors that take none.
+pub fn load_film(path: &Path) -> Result<Option<Film>, MediaError> {
+    let mut source = MediaFile::open(path)?;
+    let probe = source.probe(Kind::Raw);
+    let reference = largest_embedded(&mut source, &probe);
+    drop(source);
+    Ok(
+        raw::negative(path, reference.as_ref())?.map(|(negative, container)| Film {
+            negative,
+            orientation: if probe.slot.is_some() {
+                probe.orientation
+            } else {
+                container
+            },
+            shot: probe.shot,
+            rating: probe.rating,
+        }),
+    )
+}
+
+impl Film {
+    /// The developed picture with `settings`, at most `max_side` on each edge.
+    pub fn image(&self, settings: &Develop, max_side: u32) -> Result<FullImage, MediaError> {
+        let pixels = self.negative.render(settings);
+        let original_size = pixels.size;
+        Ok(FullImage {
+            pixels: pixels.fit_within(max_side)?,
+            original_size,
+            orientation: self.orientation,
+            shot: self.shot.clone(),
+            source: Source::RawDeveloped,
+            cached: false,
+            rating: self.rating,
+            delays: Vec::new(),
+            later_frames: Vec::new(),
+        })
+    }
 }
 
 /// A GIF or WebP file; with one frame it is a still picture.

@@ -5,6 +5,7 @@
 //! when there is one: each channel's tone curve is chosen so that the developed image has
 //! the same distribution of levels as that JPEG.
 
+use super::develop::Negative;
 use super::pixels::{Channels, Pixels};
 use super::thumb::ContentRect;
 
@@ -24,8 +25,8 @@ const SRGB_TO_XYZ: Matrix = [
 ];
 
 type Matrix = [[f32; 3]; 3];
-/// Display level for each step of linear light.
-type Curve = Vec<u8>;
+/// Display level, 0 to 255 and not yet rounded, for each step of linear light.
+pub(super) type Curve = Vec<f64>;
 
 /// How a camera's colour channels relate to standard colours.
 pub struct CameraColor {
@@ -36,7 +37,8 @@ pub struct CameraColor {
 }
 
 /// Camera channels to linear sRGB.
-struct Transform {
+#[derive(Clone)]
+pub(super) struct Transform {
     gain: [f32; 3],
     camera_to_srgb: Matrix,
 }
@@ -64,12 +66,25 @@ impl Transform {
         })
     }
 
-    fn apply(&self, camera: [f32; 3]) -> [f32; 3] {
+    /// Multipliers of the camera channels, the smallest of them 1.
+    pub(super) fn gain(&self) -> [f32; 3] {
+        self.gain
+    }
+
+    pub(super) fn matrix(&self) -> Matrix {
+        self.camera_to_srgb
+    }
+
+    /// Linear sRGB of white-balanced channels, not clipped.
+    pub(super) fn to_srgb(&self, balanced: [f32; 3]) -> [f32; 3] {
+        self.camera_to_srgb
+            .map(|row| row[0] * balanced[0] + row[1] * balanced[1] + row[2] * balanced[2])
+    }
+
+    pub(super) fn apply(&self, camera: [f32; 3]) -> [f32; 3] {
         let balanced =
             [0, 1, 2].map(|channel| (camera[channel] * self.gain[channel]).clamp(0.0, 1.0));
-        self.camera_to_srgb.map(|row| {
-            (row[0] * balanced[0] + row[1] * balanced[1] + row[2] * balanced[2]).clamp(0.0, 1.0)
-        })
+        self.to_srgb(balanced).map(|value| value.clamp(0.0, 1.0))
     }
 }
 
@@ -104,7 +119,7 @@ fn invert(m: &Matrix) -> Option<Matrix> {
     Some(inverse)
 }
 
-fn curve_index(linear: f32) -> usize {
+pub(super) fn curve_index(linear: f32) -> usize {
     (linear * (CURVE_SIZE - 1) as f32 + 0.5) as usize
 }
 
@@ -118,7 +133,7 @@ fn srgb_curve() -> Curve {
             } else {
                 1.055 * linear.powf(1.0 / 2.4) - 0.055
             };
-            (encoded * 255.0).round() as u8
+            f64::from(encoded * 255.0)
         })
         .collect()
 }
@@ -150,7 +165,7 @@ fn matching_curve(developed: &[u32], reference: &[u32; 256]) -> Curve {
             } else {
                 0.5
             };
-            (level as f64 + within - 0.5).round().clamp(0.0, 255.0) as u8
+            (level as f64 + within - 0.5).clamp(0.0, 255.0)
         })
         .collect()
 }
@@ -232,16 +247,14 @@ fn matched_curves(
     Some([0, 1, 2].map(|channel| matching_curve(&developed[channel], &wanted[channel])))
 }
 
-/// Renders `camera`, the demosaiced sensor channels of a `width` x `height` image scaled to
-/// 0..=1, as RGBA display pixels. `reference` is the camera's own JPEG of the picture.
-/// Returns `None` when the colour description is unusable.
-pub fn render(
+/// The colour transform and tone curves of a picture, or `None` when it cannot be rendered.
+fn prepare(
     camera: &[[f32; 3]],
     width: usize,
     height: usize,
     color: &CameraColor,
     reference: Option<&Pixels>,
-) -> Option<Pixels> {
+) -> Option<(Transform, [Curve; 3])> {
     if width == 0 || height == 0 || camera.len() != width * height {
         return None;
     }
@@ -252,6 +265,37 @@ pub fn render(
             let curve = srgb_curve();
             [curve.clone(), curve.clone(), curve]
         });
+    Some((transform, curves))
+}
+
+/// What [`render`] works from, kept to render the picture again with the user's settings.
+pub fn negative(
+    camera: &[[f32; 3]],
+    width: usize,
+    height: usize,
+    color: &CameraColor,
+    reference: Option<&Pixels>,
+) -> Option<Negative> {
+    let (transform, curves) = prepare(camera, width, height, color, reference)?;
+    let size = [width as u32, height as u32];
+    Some(Negative::new(camera, size, transform, curves))
+}
+
+/// Renders `camera`, the demosaiced sensor channels of a `width` x `height` image scaled to
+/// 0..=1, as RGBA display pixels. `reference` is the camera's own JPEG of the picture.
+/// Returns `None` when the colour description is unusable.
+pub fn render(
+    camera: &[[f32; 3]],
+    width: usize,
+    height: usize,
+    color: &CameraColor,
+    reference: Option<&Pixels>,
+) -> Option<Pixels> {
+    let (transform, curves) = prepare(camera, width, height, color, reference)?;
+    let curves = curves.map(|curve| {
+        let rounded = curve.iter().map(|level| level.round() as u8);
+        rounded.collect::<Vec<u8>>()
+    });
 
     let mut data = vec![0u8; width * height * 4];
     let threads = std::thread::available_parallelism().map_or(4, std::num::NonZero::get);
@@ -376,9 +420,9 @@ mod tests {
         let mut reference = [0u32; 256];
         reference[100..200].fill(7);
         let curve = matching_curve(&developed, &reference);
-        assert_eq!(curve[0], 100);
-        assert_eq!(curve[CURVE_SIZE / 4], 150);
-        assert_eq!(curve[CURVE_SIZE / 2 - 1], 199);
+        assert_eq!(curve[0].round(), 100.0);
+        assert_eq!(curve[CURVE_SIZE / 4].round(), 150.0);
+        assert_eq!(curve[CURVE_SIZE / 2 - 1].round(), 199.0);
         assert!(curve.windows(2).all(|pair| pair[0] <= pair[1]));
     }
 

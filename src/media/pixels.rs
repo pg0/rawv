@@ -1,6 +1,6 @@
 //! Pixel buffers, JPEG coding and resizing.
 
-use fast_image_resize::images::Image;
+use fast_image_resize::images::{Image, ImageRef};
 use fast_image_resize::{FilterType, PixelType, ResizeAlg, ResizeOptions, Resizer};
 use zune_core::bytestream::ZCursor;
 use zune_core::colorspace::ColorSpace;
@@ -61,6 +61,19 @@ impl Pixels {
         if long_edge <= max_long_edge || long_edge == 0 {
             return Ok(self);
         }
+        self.scaled_to(max_long_edge)
+    }
+
+    /// A copy scaled down like [`Self::fit_within`].
+    pub fn fitted(&self, max_long_edge: u32) -> Result<Self, MediaError> {
+        if self.long_edge() <= max_long_edge {
+            return Ok(self.clone());
+        }
+        self.scaled_to(max_long_edge)
+    }
+
+    fn scaled_to(&self, max_long_edge: u32) -> Result<Self, MediaError> {
+        let long_edge = self.long_edge();
         let scale = f64::from(max_long_edge) / f64::from(long_edge);
         let width = ((f64::from(self.size[0]) * scale).round() as u32).max(1);
         let height = ((f64::from(self.size[1]) * scale).round() as u32).max(1);
@@ -68,7 +81,7 @@ impl Pixels {
             Channels::Rgb => PixelType::U8x3,
             Channels::Rgba => PixelType::U8x4,
         };
-        let source = Image::from_vec_u8(self.size[0], self.size[1], self.data, pixel_type)
+        let source = ImageRef::new(self.size[0], self.size[1], &self.data, pixel_type)
             .map_err(MediaError::from_display)?;
         let mut target = Image::new(width, height, pixel_type);
         let options = ResizeOptions::new()

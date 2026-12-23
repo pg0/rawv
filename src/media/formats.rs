@@ -10,6 +10,8 @@ pub enum Kind {
     Bitmap,
     /// HEIC and HEIF, as iPhones take them.
     Heic,
+    /// SVG drawings, plain or gzipped.
+    Svg,
 }
 
 const JPEG_EXTENSIONS: &[&str] = &["jpg", "jpeg", "jpe", "jfif"];
@@ -23,6 +25,8 @@ const BITMAP_EXTENSIONS: &[&str] = &["png", "webp", "gif", "bmp", "tif", "tiff"]
 
 const HEIC_EXTENSIONS: &[&str] = &["heic", "heif", "hif"];
 
+const SVG_EXTENSIONS: &[&str] = &["svg", "svgz"];
+
 /// Every file extension rawv shows, in lower case and without the dot.
 pub fn extensions() -> impl Iterator<Item = &'static str> {
     JPEG_EXTENSIONS
@@ -30,6 +34,7 @@ pub fn extensions() -> impl Iterator<Item = &'static str> {
         .chain(RAW_EXTENSIONS)
         .chain(BITMAP_EXTENSIONS)
         .chain(HEIC_EXTENSIONS)
+        .chain(SVG_EXTENSIONS)
         .copied()
 }
 
@@ -46,6 +51,7 @@ pub fn kind_of(path: &Path) -> Option<Kind> {
         e if RAW_EXTENSIONS.contains(&e) => Some(Kind::Raw),
         e if BITMAP_EXTENSIONS.contains(&e) => Some(Kind::Bitmap),
         e if HEIC_EXTENSIONS.contains(&e) => Some(Kind::Heic),
+        e if SVG_EXTENSIONS.contains(&e) => Some(Kind::Svg),
         _ => None,
     }
 }
@@ -60,6 +66,8 @@ mod tests {
         assert_eq!(kind_of(Path::new("a/photo.JpEg")), Some(Kind::Jpeg));
         assert_eq!(kind_of(Path::new("a/scan.tiff")), Some(Kind::Bitmap));
         assert_eq!(kind_of(Path::new("a/IMG_1234.HEIC")), Some(Kind::Heic));
+        assert_eq!(kind_of(Path::new("a/logo.SVG")), Some(Kind::Svg));
+        assert_eq!(kind_of(Path::new("a/logo.svgz")), Some(Kind::Svg));
         assert_eq!(kind_of(Path::new("a/notes.txt")), None);
         assert_eq!(kind_of(Path::new("a/noext")), None);
     }

@@ -37,6 +37,11 @@ CROP_BUTTON = "917,864"
 COPY_IMAGE_ITEM = "790,493"
 COPY_PATH_ITEM = "790,516"
 COPY_NAME_ITEM = "790,539"
+# The look panel beside the viewer, with a folder of two LUTs.
+SWAP_ENTRY = "1300,137"
+STRENGTH_FULL = "1475,197"
+STRENGTH_HALF = "1364,197"
+SAVE_COPY_BUTTON = "1366,294"
 # A 6000x4000 picture fitted to the window spans x 37.5..1462.5 and y 0..950.
 LANDSCAPE_DRAG = "drag:300,200,700,500"
 
@@ -733,6 +738,93 @@ def heic(session):
     check("heic: both are listed in the gallery", gallery["rolls"][0]["images"] == 2, str(gallery["rolls"][0]))
 
 
+def svg(session):
+    from PIL import Image
+
+    folder = session.work / "svg"
+    folder.mkdir()
+    colors = {"top left": (220, 40, 40), "top right": (40, 200, 60), "bottom left": (40, 80, 230), "bottom right": (240, 220, 40)}
+    start = '<svg xmlns="http://www.w3.org/2000/svg" width="{}" height="{}">'
+    squares = "".join(
+        f'<rect x="{x}" y="{y}" width="600" height="450" fill="rgb{color}"/>'
+        for (x, y), color in zip([(0, 0), (600, 0), (0, 450), (600, 450)], colors.values())
+    )
+    (folder / "a_quadrants.svg").write_text(start.format(1200, 900) + squares + "</svg>", encoding="utf-8")
+    # No background of its own: the white paper shows around the black letters.
+    words = '<text x="200" y="140" font-family="Arial" font-size="120" text-anchor="middle">rawv</text>'
+    (folder / "b_text.svg").write_text(start.format(400, 200) + words + "</svg>", encoding="utf-8")
+    shot = session.work / "svg.png"
+    text_shot = session.work / "svg_text.png"
+    states = session.run(folder / "a_quadrants.svg",
+                         ["dump", f"shot:{shot}", "next", "dump", f"shot:{text_shot}", "escape", "dump", "quit"])
+    check("svg: three state dumps", len(states) == 3, f"got {len(states)}")
+    if len(states) != 3:
+        return
+    quadrants, text, gallery = states
+    check("svg: an SVG opens with a long edge of 4096",
+          quadrants["viewer"]["source"] == "Svg" and quadrants["viewer"]["size"] == [4096, 3072], str(quadrants["viewer"]))
+    check("svg: an SVG with text opens",
+          text["viewer"]["source"] == "Svg" and text["viewer"]["size"] == [4096, 2048], str(text["viewer"]))
+    if shot.exists():
+        image = Image.open(shot).convert("RGB")
+        middle_x, middle_y = image.width // 2, image.height // 2
+        offsets = {"top left": (-1, -1), "top right": (1, -1), "bottom left": (-1, 1), "bottom right": (1, 1)}
+        wrong = []
+        for name, color in colors.items():
+            dx, dy = offsets[name]
+            shown = image.getpixel((middle_x + dx * image.width // 8, middle_y + dy * image.height // 8))
+            if sum(abs(a - b) for a, b in zip(shown, color)) > 40:
+                wrong.append(f"{name} {shown}")
+        check("svg: shown in its own colours", not wrong, ", ".join(wrong))
+    else:
+        check("svg: shown in its own colours", False, "no screenshot")
+    if text_shot.exists():
+        image = Image.open(text_shot).convert("L")
+        width, height = image.size
+        middle = image.crop((width // 4, height * 3 // 8, width * 3 // 4, height * 5 // 8))
+        levels = middle.histogram()
+        paper = sum(levels[251:]) / sum(levels)
+        ink = sum(levels[:5]) / sum(levels)
+        check("svg: black text is drawn on white paper", paper > 0.5 and ink > 0.02, f"paper {paper:.3f}, ink {ink:.3f}")
+    else:
+        check("svg: black text is drawn on white paper", False, "no screenshot")
+    check("svg: both are listed in the gallery", gallery["rolls"][0]["images"] == 2, str(gallery["rolls"][0]))
+
+    # Files that would overflow the stack or exhaust the memory of an unguarded renderer.
+    hostile = session.work / "hostile_svg"
+    hostile.mkdir()
+    square = '<rect width="100" height="100"'
+    clips = "".join(f'<clipPath id="c{i}" clip-path="url(#c{i + 1})">{square}/></clipPath>' for i in range(5000))
+    (hostile / "a_clips.svg").write_text(
+        start.format(100, 100) + clips + square + ' clip-path="url(#c0)"/></svg>', encoding="utf-8")
+    patterns = "".join(
+        f'<pattern id="p{i}" width="100" height="100" patternUnits="userSpaceOnUse">{square} fill="url(#p{i + 1})"/></pattern>'
+        for i in range(5000))
+    (hostile / "b_patterns.svg").write_text(
+        start.format(100, 100) + patterns + square + ' fill="url(#p0)"/></svg>', encoding="utf-8")
+    (hostile / "c_groups.svg").write_text(
+        start.format(100, 100) + "<g>" * 100000 + "</g>" * 100000 + "</svg>", encoding="utf-8")
+    # The chain is named only in the second style sheet: the first one ends inside a comment.
+    rules = "".join(f".c{i}{{fill:url(#p{i})}}" for i in range(1, 20000))
+    chain = "".join(
+        f'<pattern id="p{i}" width="100" height="100" patternUnits="userSpaceOnUse">{square} class="c{i + 1}"/></pattern>'
+        for i in range(20000))
+    (hostile / "d_split_style.svg").write_text(
+        start.format(100, 100) + f"<style>/*</style><style>{rules}</style>" + chain + square + ' fill="url(#p0)"/></svg>',
+        encoding="utf-8")
+    shutil.copy(folder / "a_quadrants.svg", hostile / "e_good.svg")
+    states = session.run(hostile / "a_clips.svg", ["dump", "next", "next", "next", "next", "dump", "escape", "dump", "quit"])
+    check("svg: the window outlives hostile files", len(states) == 3, f"got {len(states)}")
+    if len(states) != 3:
+        return
+    refused, good, gallery = states
+    check("svg: a file beyond the limits is not shown",
+          refused["viewer"]["name"] == "a_clips.svg" and not refused["viewer"]["loaded"], str(refused["viewer"]))
+    check("svg: the good file beside them is shown",
+          good["viewer"]["name"] == "e_good.svg" and good["viewer"]["loaded"], str(good["viewer"]))
+    check("svg: hostile files stay listed", gallery["rolls"][0]["images"] == 5, str(gallery["rolls"][0]))
+
+
 def picture_difference(saved, expected):
     """Mean difference per channel of two pictures of the same size, 0 to 255."""
     from PIL import ImageChops, ImageStat
@@ -957,6 +1049,233 @@ def crop(session):
           str(copied[5]))
 
 
+def lut(session):
+    from PIL import Image
+
+    folder = session.work / "luts"
+    folder.mkdir()
+    # Swaps red and blue; red changes fastest.
+    swap = "TITLE \"swap\"\nLUT_3D_SIZE 2\n" + "".join(
+        f"{b} {g} {r}\n" for b in (0, 1) for g in (0, 1) for r in (0, 1))
+    (folder / "swap.cube").write_text(swap, encoding="ascii")
+    (folder / "broken.cube").write_text("LUT_3D_SIZE 2\n0 0 0\n", encoding="ascii")
+    pictures = session.work / "pictures"
+    pictures.mkdir()
+    orange, blue = (200, 100, 40), (40, 160, 220)
+    first, second = pictures / "a.png", pictures / "b.jpg"
+    Image.new("RGB", (3000, 2000), orange).save(first)
+    Image.new("RGB", (3000, 2000), blue).save(second, quality=95)
+    original = first.read_bytes()
+
+    def shot(name):
+        return session.work / f"{name}.png"
+
+    def shows(name, colour, at=(600, 475)):
+        with Image.open(shot(name)) as picture:
+            seen = picture.convert("RGB").getpixel(at)
+        return all(abs(a - b) <= 3 for a, b in zip(seen, colour)), str(seen)
+
+    def is_colour(path, colour):
+        with Image.open(path) as picture:
+            seen = picture.convert("RGB").getpixel((picture.width // 2, picture.height // 2))
+            return all(abs(a - b) <= 3 for a, b in zip(seen, colour)), f"{picture.size} {seen}"
+
+    swapped = orange[::-1]
+    states = session.run(first, [
+        "save-copy", "dump", f"shot:{shot('none')}",
+        f"lut-folder:{folder}", "lut:swap.cube", "dump", f"shot:{shot('on')}",
+        "key:V", "dump", f"shot:{shot('off')}",
+        "key:V", "lut-strength:50", "dump", f"shot:{shot('half')}",
+        "lut-strength:100", "next", "dump", f"shot:{shot('next')}", "quit",
+    ])
+    check("lut: five state dumps", len(states) == 5, f"got {len(states)}")
+    if len(states) != 5:
+        return
+    none, on, off, half, stepped = states
+    check("lut: without a LUT Save copy says what to do and writes nothing",
+          "Choose a LUT" in (none["toast"] or "") and not list(pictures.glob("*_look*")), str(none["toast"]))
+    check("lut: the picture is as it is without a LUT", *shows("none", orange))
+    check("lut: the chosen LUT is active and graded at full resolution",
+          on["lut"]["name"] == "swap.cube" and on["lut"]["on"] and on["lut"]["active"] and on["lut"]["strength"] == 100
+          and on["viewer"]["full_resolution"], f'{on["lut"]} {on["viewer"]["full_resolution"]}')
+    check("lut: on screen the channels are swapped", *shows("on", swapped))
+    check("lut: V turns it off", off["lut"]["on"] is False and off["lut"]["active"] is False, str(off["lut"]))
+    check("lut: off shows the picture's own colours", *shows("off", orange))
+    check("lut: at 50 % the colours are half way", *shows("half", tuple((a + b) // 2 for a, b in zip(orange, swapped))))
+    check("lut: the next picture has the look too",
+          stepped["viewer"]["name"] == "b.jpg" and stepped["viewer"]["full_resolution"], str(stepped["viewer"]))
+    check("lut: the next picture's channels are swapped", *shows("next", blue[::-1]))
+
+    states = session.run(first, [
+        "dump", f"shot:{shot('restart')}", "save-copy", "dump", "copy-image", "dump",
+        "rotate-cw", "save-copy", "rotate-ccw",
+        "drag:400,300,800,600", "crop", "save-crop", "reset-crop",
+        "next", "drag:400,300,800,600", "crop", "overwrite", "dump", "quit",
+    ])
+    check("lut: four state dumps after a restart", len(states) == 4, f"got {len(states)}")
+    if len(states) != 4:
+        return
+    restarted, saved, copied, overwritten = states
+    check("lut: folder, LUT, strength and on are kept",
+          restarted["lut"]["name"] == "swap.cube" and restarted["lut"]["active"] and restarted["lut"]["strength"] == 100,
+          str(restarted["lut"]))
+    check("lut: after a restart the look shows", *shows("restart", swapped))
+    look = pictures / "a_look.jpg"
+    check("lut: Save copy says where it saved", "a_look.jpg" in (saved["toast"] or ""), str(saved["toast"]))
+    check("lut: the copy is full size with the look", look.exists() and Image.open(look).size == (3000, 2000)
+          and is_colour(look, swapped)[0], str(look.exists() and is_colour(look, swapped)[1]))
+    check("lut: the original's bytes are unchanged", first.read_bytes() == original)
+    check("lut: copying gives the whole picture", copied["copied"] == {"image": [3000, 2000]}, str(copied["copied"]))
+    turned = pictures / "a_look2.jpg"
+    check("lut: a copy of a turned picture is turned", turned.exists() and Image.open(turned).size == (2000, 3000))
+    cropped = pictures / "a_crop.png"
+    check("lut: Save crop carries the look", cropped.exists() and is_colour(cropped, swapped)[0],
+          str(cropped.exists() and is_colour(cropped, swapped)[1]))
+    check("lut: Save over the original keeps its colours",
+          Image.open(second).size != (3000, 2000) and is_colour(second, blue)[0], is_colour(second, blue)[1])
+
+    states = session.run(first, [
+        "lut:broken.cube", "dump", f"shot:{shot('broken')}", "next", "dump", "quit",
+    ])
+    check("lut: two state dumps with a broken LUT", len(states) == 2, f"got {len(states)}")
+    if len(states) != 2:
+        return
+    check("lut: a broken LUT gives a message", "broken.cube" in (states[0]["toast"] or ""), str(states[0]["toast"]))
+    check("lut: and the picture without it",
+          states[0]["lut"]["active"] is False and shows("broken", orange)[0], shows("broken", orange)[1])
+
+    (session.data / "config.json").unlink()
+    states = session.run(first, [
+        "key:D", f"lut-folder:{folder}", "dump", f"click:{SWAP_ENTRY}", "dump", f"shot:{shot('panel')}",
+        f"drag:{STRENGTH_FULL},{STRENGTH_HALF}", "dump", f"shot:{shot('dragged')}",
+        f"double-click:{STRENGTH_HALF}", "dump", f"click:{SAVE_COPY_BUTTON}", "dump",
+        "lut:none", "dump", f"shot:{shot('chosen-none')}", "key:D", "dump", "quit",
+    ])
+    check("lut: seven state dumps with the panel", len(states) == 7, f"got {len(states)}")
+    if len(states) != 7:
+        return
+    listed, picked, dragged, reset, copied, cleared, closed = states
+    check("lut: D opens the panel and lists the folder's files by name",
+          listed["lut"]["panel"] and listed["lut"]["files"] == ["broken.cube", "swap.cube"], str(listed["lut"]))
+    check("lut: a click in the list chooses", picked["lut"]["name"] == "swap.cube" and picked["lut"]["active"], str(picked["lut"]))
+    check("lut: the picture beside the panel has the look", *shows("panel", swapped))
+    check("lut: dragging the slider changes the strength and ends at full resolution",
+          35 <= dragged["lut"]["strength"] <= 65 and dragged["viewer"]["full_resolution"],
+          f'{dragged["lut"]} {dragged["viewer"]["full_resolution"]}')
+    check("lut: a double click resets the strength", reset["lut"]["strength"] == 100, str(reset["lut"]))
+    check("lut: the panel's button saves a copy", "a_look3.jpg" in (copied["toast"] or ""), str(copied["toast"]))
+    check("lut: None takes the look away", cleared["lut"]["name"] is None and shows("chosen-none", orange)[0],
+          shows("chosen-none", orange)[1])
+    check("lut: D closes the panel", closed["lut"]["panel"] is False, str(closed["lut"]))
+
+
+def develop(session):
+    from PIL import Image, ImageChops, ImageStat
+
+    raw_file = session.photos / "DSC00001.ARW"
+    original = raw_file.read_bytes()
+    store = session.data / "develop.json"
+
+    def shot(name):
+        return session.work / f"{name}.png"
+
+    def picture(name):
+        # Left of the panel and above the info line, which shows load times.
+        with Image.open(shot(name)) as image:
+            return image.convert("RGB").crop((0, 0, image.width * 4 // 5, image.height * 9 // 10))
+
+    def brightness(name):
+        return ImageStat.Stat(picture(name).convert("L")).mean[0]
+
+    def same(a, b):
+        box = ImageChops.difference(picture(a), picture(b)).getbbox()
+        return box is None, f"differs in {box}"
+
+    def exposure(state):
+        return state["develop"]["settings"]["exposure"]
+
+    def photos():
+        return json.loads(store.read_text(encoding="utf-8"))["photos"] if store.exists() else {}
+
+    states = session.run(raw_file, [
+        "raw-mode", "key:D", "dump", f"shot:{shot('neutral')}",
+        "develop:exposure=1", "dump", f"shot:{shot('up')}",
+        "develop:exposure=-1", f"shot:{shot('down')}",
+        "develop-reset", "dump", f"shot:{shot('reset')}",
+        "develop:exposure=1", "next", "dump", "prev", "dump", f"shot:{shot('back')}",
+        "save-copy", "dump", "quit",
+    ])
+    check("develop: six state dumps", len(states) == 6, f"got {len(states)}")
+    if len(states) != 6:
+        return
+    neutral, up, reset, other, back, saved = states
+    check("develop: a RAW file starts without settings and takes them",
+          exposure(neutral) == 0 and neutral["develop"]["unavailable"] is None
+          and neutral["viewer"]["source"] == "RawDeveloped", str(neutral["develop"]))
+    check("develop: a value is set and shown at full resolution",
+          exposure(up) == 100 and up["viewer"]["full_resolution"] and up["viewer"]["size"] == [4240, 2832],
+          f'{up["develop"]} {up["viewer"]}')
+    levels = [brightness(name) for name in ("down", "neutral", "up")]
+    check("develop: exposure darkens and brightens the picture",
+          levels[0] + 20 < levels[1] < levels[2] - 20, str(levels))
+    check("develop: Reset returns to exactly the earlier picture", exposure(reset) == 0 and same("neutral", "reset")[0],
+          same("neutral", "reset")[1])
+    check("develop: the next photo has its own settings", exposure(other) == 0, str(other["develop"]))
+    check("develop: they are there again after next and previous", exposure(back) == 100 and same("up", "back")[0],
+          f'{back["develop"]} {same("up", "back")[1]}')
+    copy = session.photos / "DSC00001_look.jpg"
+    size, level = None, None
+    if copy.exists():
+        with Image.open(copy) as image:
+            size = image.size
+            level = ImageStat.Stat(image.convert("L")).mean[0]
+    check("develop: Save copy writes the photo with its settings at full size",
+          size == (4240, 2832) and level > levels[1] + 20, f'{size} {level} {saved["toast"]}')
+    check("develop: the original's bytes are unchanged", raw_file.read_bytes() == original)
+    check("develop: one photo is stored", len(photos()) == 1, str(photos()))
+
+    states = session.run(raw_file, [
+        "dump", f"shot:{shot('restart')}",
+        "raw-mode", "dump", "rotate-cw", "key:3", "dump", "next", "prev", "dump", "quit",
+    ])
+    check("develop: four state dumps after a restart", len(states) == 4, f"got {len(states)}")
+    if len(states) != 4:
+        return
+    restarted, embedded, _, rated = states
+    check("develop: the settings are kept for the next start", exposure(restarted) == 100, str(restarted["develop"]))
+    check("develop: a photo with settings is shown developed whatever the RAW setting says",
+          embedded["raw"] == "Embedded" and embedded["viewer"]["source"] == "RawDeveloped", str(embedded["viewer"]))
+    check("develop: rotating and rating keep the settings",
+          raw_file.read_bytes() != original and exposure(rated) == 100, f'{rated["develop"]} {rated["toast"]}')
+
+    states = session.run(raw_file, [
+        "dump", "develop-reset", "dump", "key:D", "drag:1366,230,1440,230", "dump",
+        "double-click:1440,230", "dump", "quit",
+    ])
+    check("develop: four state dumps with the slider", len(states) == 4, f"got {len(states)}")
+    if len(states) != 4:
+        return
+    before, cleared, dragged, clicked = states
+    check("develop: neutral again shows the camera preview and stores nothing",
+          exposure(before) == 100 and exposure(cleared) == 0 and cleared["viewer"]["source"] == "RawPreview",
+          f'{cleared["develop"]} {cleared["viewer"]["source"]}')
+    check("develop: dragging a slider changes the value and ends at full resolution",
+          exposure(dragged) > 50 and dragged["viewer"]["full_resolution"]
+          and dragged["viewer"]["source"] == "RawDeveloped", f'{dragged["develop"]} {dragged["viewer"]}')
+    check("develop: a double click resets the slider", exposure(clicked) == 0 and photos() == {},
+          f'{clicked["develop"]} {photos()}')
+
+    states = session.run(session.photos / "IMG_0001.JPG", [
+        "key:D", "dump", "develop:exposure=1", "dump", "key:F", "dump", "key:D", "dump", "quit",
+    ])
+    check("develop: other files say that only RAW files can be developed",
+          len(states) == 4 and "RAW" in (states[0]["develop"]["unavailable"] or "")
+          and "RAW" in (states[1]["toast"] or "") and photos() == {}, str(states and states[-1]["develop"]))
+    check("develop: fullscreen hides the panel until D opens it there",
+          len(states) == 4 and states[2]["fullscreen"] and not states[2]["lut"]["panel"] and states[3]["lut"]["panel"],
+          str([(state["fullscreen"], state["lut"]["panel"]) for state in states]))
+
+
 SESSIONS = {
     "gallery": gallery,
     "viewer": viewer,
@@ -974,7 +1293,10 @@ SESSIONS = {
     "register": register,
     "animation": animation,
     "heic": heic,
+    "svg": svg,
     "crop": crop,
+    "lut": lut,
+    "develop": develop,
 }
 
 

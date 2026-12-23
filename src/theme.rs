@@ -18,6 +18,8 @@ pub const ON_ACCENT: Color32 = Color32::from_rgb(0x11, 0x11, 0x11);
 pub const STRIP: Color32 = Color32::from_rgb(0x0c, 0x0c, 0x0c);
 pub const SPROCKET: Color32 = Color32::BLACK;
 pub const FRAME: Color32 = Color32::BLACK;
+/// What an SVG is drawn on, opaque: black drawings would vanish on the dark viewer.
+pub const SVG_PAPER: Color32 = Color32::WHITE;
 pub const FRAME_EMPTY: Color32 = Color32::from_rgb(0x1a, 0x1a, 0x1a);
 pub const FRAME_HOVER: Color32 = Color32::from_rgb(0x44, 0x44, 0x44);
 pub const BUTTON: Color32 = Color32::from_rgb(0x1a, 0x1a, 0x1a);
@@ -26,6 +28,8 @@ pub const BUTTON_BORDER: Color32 = Color32::from_rgb(0x2a, 0x2a, 0x2a);
 pub const VIEWER_BACKGROUND: Color32 = Color32::from_rgb(0x05, 0x05, 0x05);
 pub const OVERLAY: Color32 = Color32::from_rgba_premultiplied(0, 0, 0, 170);
 pub const OVERLAY_BORDER: Color32 = Color32::from_rgb(0x33, 0x33, 0x33);
+/// The colour of Windows' own dark title bar.
+pub const TITLE_BAR: Color32 = Color32::from_rgb(0x20, 0x20, 0x20);
 
 const STRONG_FAMILY: &str = "strong";
 
@@ -63,6 +67,17 @@ pub fn button_response(
             .rect_filled(response.rect, 8.0, BUTTON_HOVER.gamma_multiply(0.3));
     }
     response
+}
+
+/// Makes the system's title bar dark. The colour is set explicitly because the dark theme
+/// alone shows only once the window's activation changes, which a window that is already in
+/// front when it appears does not get.
+pub fn dark_title_bar(window: &winit::window::Window) {
+    use winit::platform::windows::{Color, WindowExtWindows};
+
+    window.set_theme(Some(winit::window::Theme::Dark));
+    let [r, g, b, _] = TITLE_BAR.to_array();
+    window.set_title_background_color(Some(Color::from_rgb(r, g, b)));
 }
 
 pub fn apply(ctx: &egui::Context) {

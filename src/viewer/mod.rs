@@ -3,6 +3,7 @@
 pub mod crop;
 pub mod info;
 pub mod loader;
+pub mod panel;
 
 use std::sync::Arc;
 
@@ -13,6 +14,7 @@ use egui::{
 
 use crate::command::{Command, Direction};
 use crate::config::WheelAction;
+use crate::develops::Settings;
 use crate::draw;
 use crate::library::listing::{FileId, ImageEntry};
 use crate::media::crop as media_crop;
@@ -51,6 +53,10 @@ pub struct Viewer {
     /// Gallery roll the image list came from.
     pub roll: Option<usize>,
     pub raw_mode: RawMode,
+    /// The RAW settings of the photos; a photo with some is shown developed.
+    pub settings: Settings,
+    /// Set while a RAW slider is dragged: the developed picture stays when it passes zero.
+    pub developing: bool,
     /// Set while a single file is shown and its folder listing has not arrived yet.
     pub awaits_folder: bool,
     zoom: Zoom,
@@ -91,6 +97,10 @@ pub struct ViewerContext<'a> {
     /// Fullscreen shows the picture without marks.
     pub fullscreen: bool,
     pub wheel: WheelAction,
+    /// Name of the LUT while it is active.
+    pub lut: Option<&'a str>,
+    /// The viewed photo has RAW settings.
+    pub adjusted: bool,
 }
 
 struct Picture {
@@ -118,6 +128,8 @@ impl Viewer {
             images,
             roll,
             raw_mode,
+            settings: Settings::default(),
+            developing: false,
             awaits_folder: false,
             zoom: Zoom::Fit,
             pan: Vec2::ZERO,
@@ -156,7 +168,14 @@ impl Viewer {
             return vec![preview];
         }
         let developed = LoadKey::new(entry, Rendition::Developed);
-        match self.raw_mode {
+        // A photo with settings is always shown developed with them.
+        let held = is_current && self.developing;
+        let mode = if held || !self.settings.of(&entry.id).is_neutral() {
+            RawMode::Developed
+        } else {
+            self.raw_mode
+        };
+        match mode {
             RawMode::Embedded => vec![preview],
             RawMode::Developed if is_current => vec![preview, developed],
             RawMode::Developed => vec![developed],
@@ -577,7 +596,13 @@ impl Viewer {
             draw::rating(&painter, right, rating, RATING_STAR);
         }
         if cx.show_info {
-            self.paint_info(ui, rect, &entry, &state);
+            let marks: Vec<String> = cx
+                .adjusted
+                .then(|| "adjusted".to_owned())
+                .into_iter()
+                .chain(cx.lut.map(|name| format!("LUT {name}")))
+                .collect();
+            self.paint_info(ui, rect, &entry, &state, marks);
         }
         commands.extend(self.edge_buttons(ui, rect, pointer));
         let marks = self.crop.selection.is_some() || self.crop.applied.is_some();
@@ -754,7 +779,14 @@ impl Viewer {
         }
     }
 
-    fn paint_info(&self, ui: &Ui, rect: Rect, entry: &ImageEntry, state: &LoadState<'_>) {
+    fn paint_info(
+        &self,
+        ui: &Ui,
+        rect: Rect,
+        entry: &ImageEntry,
+        state: &LoadState<'_>,
+        marks: Vec<String>,
+    ) {
         let painter = ui.painter_at(rect);
         let bar = Rect::from_min_max(
             egui::pos2(rect.left(), rect.bottom() - INFO_HEIGHT),
@@ -771,7 +803,8 @@ impl Viewer {
         gradient.add_triangle(0, 2, 3);
         painter.add(egui::Shape::mesh(gradient));
 
-        let mut pieces: Vec<String> = Vec::new();
+        // First, where a long line does not cut it off.
+        let mut pieces = marks;
         if let Some(folder) = entry.id.path.parent().and_then(|p| p.file_name()) {
             pieces.push(folder.to_string_lossy().into_owned());
         }
@@ -891,11 +924,11 @@ impl Viewer {
 
 /// Sizes of the camera previews `loader` holds.
 fn preview_size_in(loader: &FullLoader) -> impl Fn(&LoadKey) -> Option<[u32; 2]> + '_ {
-    |key| match loader.state(key) {
-        LoadState::Ready(loaded) if loaded.source == Source::RawPreview => {
-            Some(loaded.original_size)
-        }
-        _ => None,
+    |key| {
+        loader
+            .decoded(key)
+            .filter(|loaded| loaded.source == Source::RawPreview)
+            .map(|loaded| loaded.original_size)
     }
 }
 

@@ -6,6 +6,7 @@ use egui::{Key, Modifiers};
 
 use crate::config::{ArrowAction, WheelAction};
 use crate::library::listing::SortOrder;
+use crate::media::develop::Control;
 use crate::media::load::RawMode;
 use crate::viewer::crop::AspectRatio;
 
@@ -19,7 +20,7 @@ pub enum Direction {
 
 /// A value for one setting. `Command::Set` is the only way a setting changes; keys that
 /// step through a setting's values send it with the next value.
-#[derive(Clone, Copy, Debug, PartialEq)]
+#[derive(Clone, Debug, PartialEq)]
 pub enum Setting {
     Wheel(WheelAction),
     Arrows(ArrowAction),
@@ -31,6 +32,13 @@ pub enum Setting {
     /// A thumbnail size preset, by its scale.
     ThumbSize(f32),
     Sort(SortOrder),
+    /// The folder the `.cube` files are listed from.
+    LutFolder(PathBuf),
+    /// The file name of the LUT in that folder; `None` for no LUT.
+    Lut(Option<String>),
+    /// How much of the LUT is applied, in percent.
+    LutStrength(u8),
+    LutOn(bool),
 }
 
 #[derive(Clone, Debug, PartialEq)]
@@ -95,6 +103,18 @@ pub enum Command {
     ClearCaches,
     /// Gives one setting a value.
     Set(Setting),
+    /// Shows or hides the LUT panel beside the viewer.
+    ToggleLookPanel,
+    /// Turns the chosen LUT on or off.
+    ToggleLut,
+    /// Asks for the LUT folder.
+    ChooseLutFolder,
+    /// Writes the picture as shown, with the look, as a new JPEG beside the original.
+    SaveCopy,
+    /// Gives one RAW setting of the viewed photo a value, in stored units.
+    Develop(Control, i16),
+    /// Takes all RAW settings of the viewed photo back.
+    ResetDevelop,
     ToggleInfo,
     /// Swaps what the wheel and Ctrl+wheel do in the viewer: zoom or step.
     ToggleWheelAction,
@@ -208,6 +228,9 @@ const BINDINGS: &[Binding] = &[
     bind(NONE, Key::Minus, VIEWER, || Command::ZoomOut, Some(("-", "Zoom out"))),
     bind(NONE, Key::Slash, VIEWER, || Command::ZoomFit, Some(("/ or Middle click", "Fit to window"))),
     bind(NONE, Key::I, VIEWER, || Command::ToggleInfo, Some(("I", "Info line"))),
+    bind(NONE, Key::D, VIEWER, || Command::ToggleLookPanel, Some(("D", "Panel: LUT and RAW settings"))),
+    bind(NONE, Key::V, VIEWER, || Command::ToggleLut, Some(("V", "LUT on / off"))),
+    bind(CTRL, Key::E, VIEWER, || Command::SaveCopy, Some(("Ctrl+E", "Save copy: a new JPEG as shown"))),
     bind(NONE, Key::Enter, VIEWER, || Command::Escape, Some(("Enter", "Back to folder"))),
     bind(NONE, Key::C, VIEWER, || Command::Crop, Some(("Drag / C", "Mark an area / crop to it"))),
     bind(CTRL_SHIFT, Key::S, VIEWER, || Command::SaveCrop, Some(("Ctrl+Shift+S", "Save crop: a new file beside the original"))),
@@ -360,6 +383,29 @@ pub fn parse(text: &str) -> Option<Command> {
         ("raw-cache", None) => Command::CycleRawCache,
         ("clear-caches", None) => Command::ClearCaches,
         ("info", None) => Command::ToggleInfo,
+        ("lut-panel", None) => Command::ToggleLookPanel,
+        ("lut-toggle", None) => Command::ToggleLut,
+        ("lut-folder", Some(path)) => Command::Set(Setting::LutFolder(PathBuf::from(path.trim()))),
+        ("lut", Some(name)) => {
+            let name = Some(name.trim()).filter(|name| *name != "none");
+            Command::Set(Setting::Lut(name.map(str::to_owned)))
+        }
+        ("lut-strength", Some(percent)) => Command::Set(Setting::LutStrength(
+            percent
+                .trim()
+                .parse()
+                .ok()
+                .filter(|percent| *percent <= 100)?,
+        )),
+        ("save-copy", None) => Command::SaveCopy,
+        ("develop", Some(setting)) => {
+            let (name, value) = setting.split_once('=')?;
+            let control = Control::ALL
+                .into_iter()
+                .find(|control| control.label().eq_ignore_ascii_case(name.trim()))?;
+            Command::Develop(control, control.stored(value.trim().parse().ok()?)?)
+        }
+        ("develop-reset", None) => Command::ResetDevelop,
         ("wheel-action", None) => Command::ToggleWheelAction,
         ("arrow-action", None) => Command::ToggleArrowAction,
         ("help", None) => Command::ToggleHelp,

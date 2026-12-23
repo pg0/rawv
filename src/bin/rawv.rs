@@ -64,6 +64,10 @@ fn main() -> ExitCode {
         options,
         Box::new(move |creation| {
             app.attach(&creation.egui_ctx);
+            // The window is still hidden here.
+            if let Some(window) = creation.winit_window() {
+                rawv::theme::dark_title_bar(window);
+            }
             Ok(Box::new(app))
         }),
     );

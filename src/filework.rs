@@ -6,8 +6,10 @@ use std::sync::mpsc::{self, Receiver, Sender};
 
 use crate::library::listing::ImageEntry;
 use crate::media::crop::{self, Area, Format, Replaced};
+use crate::media::develop::Develop;
 use crate::media::developed::DevelopedCache;
-use crate::media::load::{DevelopSlot, Rendition};
+use crate::media::load::{self, DevelopSlot, Rendition, Source};
+use crate::media::lut::Look;
 use crate::media::orientation::Orientation;
 use crate::media::pixels::Pixels;
 use crate::media::rate::{self, RateOutcome};
@@ -17,15 +19,18 @@ use crate::media::xmp::Rating;
 use crate::repaint::Repaint;
 use crate::thumbs::store::ThumbStore;
 
-/// Which picture of a file, turned how, and which part of it.
-#[derive(Clone, Copy, Debug, PartialEq)]
+/// Which picture of a file, turned how, which part of it, and with what look.
+#[derive(Clone, Debug, PartialEq)]
 pub struct Cut {
     pub rendition: Rendition,
     pub orientation: Orientation,
     pub area: Area,
+    /// The RAW settings of the photo, neutral for other files.
+    pub develop: Develop,
+    pub look: Option<Look>,
 }
 
-#[derive(Clone, Copy)]
+#[derive(Clone)]
 pub enum Job {
     Rotate(Orientation),
     Rate(Rating),
@@ -36,7 +41,10 @@ pub enum Job {
     },
     /// Writes the part of the picture as a new file beside the original.
     SaveCrop(Cut),
-    /// Writes the part of the picture in the place of the original.
+    /// Writes the part of the picture as a new JPEG beside the original, with its look.
+    SaveCopy(Cut),
+    /// Writes the part of the picture in the place of the original, without its look:
+    /// originals keep their colours.
     Overwrite(Cut),
     /// Reads the part of the picture for the clipboard.
     Copy(Cut),
@@ -47,6 +55,7 @@ pub enum Outcome {
     Rated(RateOutcome),
     Removed(Removal),
     CropSaved(PathBuf),
+    CopySaved(PathBuf),
     /// The file now holds the crop; `entry` describes it as it is now.
     Overwritten {
         entry: ImageEntry,
@@ -75,7 +84,7 @@ impl FileWorker {
         std::thread::spawn(move || {
             for (entry, job) in job_rx {
                 let result =
-                    run(&entry, job, &store, &developed).map_err(|error| error.to_string());
+                    run(&entry, job.clone(), &store, &developed).map_err(|error| error.to_string());
                 if done_tx.send(Done { entry, job, result }).is_err() {
                     return;
                 }
@@ -119,14 +128,33 @@ fn run(
             cache: developed,
             key: &key,
         };
-        crop::render(
-            path,
-            entry.kind,
-            cut.rendition,
-            cut.orientation,
-            cut.area,
-            Some(slot),
-        )
+        // A photo with settings is developed with them, whatever the viewer shows by now.
+        let film = if cut.develop.is_neutral() {
+            None
+        } else {
+            load::load_film(path)?
+        };
+        match film {
+            Some(film) => {
+                let pixels = film.negative.render(&cut.develop);
+                Ok((
+                    crop::cut(&pixels, cut.orientation, cut.area),
+                    Source::RawDeveloped,
+                ))
+            }
+            None => crop::render(
+                path,
+                entry.kind,
+                cut.rendition,
+                cut.orientation,
+                cut.area,
+                Some(slot),
+            ),
+        }
+        .map(|(pixels, source)| match &cut.look {
+            Some(look) => (look.graded(&pixels), source),
+            None => (pixels, source),
+        })
     };
     match job {
         Job::Rotate(orientation) => {
@@ -149,8 +177,12 @@ fn run(
             let saved = crop::save(path, &pixels, Format::for_source(source))?;
             Ok(Outcome::CropSaved(saved))
         }
+        Job::SaveCopy(cut) => {
+            let (pixels, _) = render(cut)?;
+            Ok(Outcome::CopySaved(crop::save_look(path, &pixels)?))
+        }
         Job::Overwrite(cut) => {
-            let (pixels, source) = render(cut)?;
+            let (pixels, source) = render(Cut { look: None, ..cut })?;
             let original = crop::overwrite(path, entry.kind, &pixels, source)?;
             let entry = ImageEntry::from_path(path)?;
             Ok(Outcome::Overwritten { entry, original })

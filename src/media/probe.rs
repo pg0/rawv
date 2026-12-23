@@ -99,7 +99,7 @@ impl MediaFile {
                 position: 0,
             }),
             Kind::Heic if formats::is_jpeg(&self.head) => probe_jpeg(&self.head),
-            Kind::Bitmap | Kind::Heic => Probe::default(),
+            Kind::Bitmap | Kind::Heic | Kind::Svg => Probe::default(),
         }
     }
 }

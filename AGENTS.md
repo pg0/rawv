@@ -1,7 +1,8 @@
 # rawv
 
-Fast, minimal photo and RAW viewer for Windows. Pure Rust, egui on OpenGL. Viewer only: the
-edits are lossless rotation and a crop, saved beside the original or in its place.
+Fast, minimal photo and RAW viewer for Windows. Pure Rust, egui on OpenGL. A viewer: it edits
+files only by lossless rotation, a crop (beside the original or in its place) and copies saved
+with RAW settings or a LUT's look beside the original.
 
 ## Commands
 
@@ -32,13 +33,13 @@ input of the person at the computer.
 
 ## Release
 
-The version stays 0.1.3 (`Cargo.toml`, tag `v0.1.3`) whatever changes, until the owner asks
+The version stays 0.2.0 (`Cargo.toml`, tag `v0.2.0`) whatever changes, until the owner asks
 for a new release; then both change together and a new GitHub release is made. A release is `dist/rawv-windows-x64.zip` with both executables and the
 README, attached to the GitHub release:
 
 ```
 cargo build --release && python tools/package.py      # writes dist/rawv-windows-x64.zip
-gh release upload v0.1.3 dist/rawv-windows-x64.zip --clobber
+gh release upload v0.2.0 dist/rawv-windows-x64.zip --clobber
 ```
 
 The executables link the C runtime statically (`.cargo/config.toml`) and need nothing installed.
@@ -47,11 +48,13 @@ The executables link the C runtime statically (`.cargo/config.toml`) and need no
 
 | Folder | Holds |
 |---|---|
-| `src/media/` | File reading: `probe` (TIFF/EXIF directories, one open and one head read per file), `load` (full image), `thumb`, `rotate`, `raw` (sensor data through rawler), `render` (camera colours to display pixels), `developed` (cache of developed RAW images), `pixels`, `animation` (GIF and WebP frames), `heic` (HEIC through zune-heic, pure Rust), `crop` (cutting a picture as shown, saving it beside or over the original) |
+| `src/media/` | File reading: `probe` (TIFF/EXIF directories, one open and one head read per file), `load` (full image), `thumb`, `rotate`, `raw` (sensor data through rawler), `render` (camera colours to display pixels), `develop` (the user's RAW settings and rendering with them), `developed` (cache of developed RAW images), `pixels`, `animation` (GIF and WebP frames), `heic` (HEIC through zune-heic, pure Rust), `svg` (SVG and SVGZ through resvg), `svg_limits` (what an SVG may ask of the renderer), `crop` (cutting a picture as shown, saving it beside or over the original), `lut` (`.cube` parsing and applying a look) |
+| `src/luts.rs` | The LUT folder's listing and parsed tables, read on a worker |
+| `src/develops.rs` | Each photo's RAW settings (`develop.json` in the data folder), written by its own thread |
 | `src/library/` | Folder listing, natural sort, background lister |
 | `src/thumbs/` | Thumbnail store (redb, one local file) and worker service |
 | `src/gallery/` | Folder view: rolls, layout maths, selection |
-| `src/viewer/` | Single-image view, full-image loader, info line, `crop` (marked area, aspect ratios and turning them, crop bar) |
+| `src/viewer/` | Single-image view, full-image loader (also applies RAW settings and the look), info line, `panel` (LUT and RAW develop panel), `crop` (marked area, aspect ratios and turning them, crop bar) |
 | `src/config.rs` | Settings kept between sessions and where data is stored |
 | `src/filework.rs` | The one thread that works on photo files: rotate, rate, remove, save a crop, read a picture for the clipboard |
 | `src/workers.rs` | `WantedPool`: workers pull from a "wanted" list the interface republishes each frame |
@@ -94,11 +97,22 @@ The executables link the C runtime statically (`.cargo/config.toml`) and need no
 - Colours, fonts and sizes come from `theme.rs` and `gallery/layout.rs`.
 - A setting is a field of `Config` changed only in `App::apply`, through `Command::Set(Setting)`.
   Its row in the settings panel (`App::settings_panel`) lists every value; its key steps to
-  the next value through the same `App::apply`.
+  the next value through the same `App::apply`. The LUT settings have their controls in the LUT
+  panel (`viewer/panel.rs`) instead.
 - A RAW file has two renditions (`media::load::Rendition`): the camera's embedded JPEG and
   the developed sensor data. `Viewer::renditions` decides which to load; the preview stands
   in until the developed one is ready. Developed images take brightness and contrast from
   the embedded JPEG (`media/render.rs`).
+- A look (`media::lut::Look`) is a view setting. The loader grades decoded pixels on its workers
+  and regrades from the kept ungraded pixels, never by decoding again (except once, when they
+  were not kept). Gallery thumbnails and Save over the original get no look.
+- RAW settings (`media::develop::Develop`) belong to one photo and change only through
+  `Command::Develop` and `ResetDevelop`. Neutral settings must render exactly what `render`
+  does and are loaded the ordinary way, so `DEVELOP_VERSION` and the developed cache do not
+  depend on them. Order: camera matrix, white balance, exposure, highlights and shadows, the
+  curves matched to the camera JPEG, contrast, saturation, then the LUT.
+- The loader holds sensor data (`media::load::Film`) only for the RAW file on screen, while the
+  panel is open or the photo has settings.
 - No `unsafe` (forbidden in `Cargo.toml`), no `unwrap`/`expect` outside tests (clippy denies them).
 
 ## Known limits
@@ -106,6 +120,15 @@ The executables link the C runtime statically (`.cargo/config.toml`) and need no
 - AVIF and JPEG XL are not decoded. HEIC takes no rating and rotates for the session only. No colour management. Animated GIF and WebP files play in the viewer
   (`media/animation.rs`); one whose frames need more than 256 MB shows its first frame, and
   gallery thumbnails always show the first frame.
+- SVG takes no rating, rotates for the session only and is drawn on white. The viewer renders
+  it once with a long edge of 4096 px; deep zoom does not render it again. Images it refers to
+  are read from data URLs only, never from files or the network (`media/svg.rs`).
+- SVGs over fixed bounds on size, nesting plus definitions (32768 levels, about 16000 one-shape
+  clip paths), nodes after copying (1,000,000), draw cost and layer pixels are refused
+  (`media/svg_limits.rs`), as neither a stack overflow nor a failed allocation can be caught.
+  One decode can still take about 2 GB (nodes and layers each up to 1 GB). Time is not bounded
+  (style rules times elements, copied patterns and markers, overlapping shapes), nor is the
+  memory of single shapes.
 - Files without an EXIF orientation value (PNG, plain JPEG) and RAW containers that are not
   TIFF-based (CR3, RAF) rotate for the session only.
 - Dragging an image out of the window is checked by `verify.py` only up to the point where
@@ -126,3 +149,14 @@ The executables link the C runtime statically (`.cargo/config.toml`) and need no
 - Developed RAW images get no lens corrections (distortion, vignetting) and, without an
   embedded JPEG to follow, only the plain sRGB tone curve.
 - With nested folders shown, every folder below the open one is listed at once.
+- LUTs work on 8-bit display pixels, without dithering. A copy saved with a look is a JPEG
+  without EXIF data; transparent parts turn black, an animation keeps its first frame.
+- While a LUT is chosen or its panel open, each loaded picture is held a second time in memory
+  (about 100 MB per 24 MP).
+- A picture not yet graded shows its ungraded thumbnail for that moment.
+- A LUT file changed on disk is read anew after a restart.
+- RAW settings are keyed by path (case ignored) and modification time: a moved or renamed photo
+  loses them until it is back. Two running rawv keep each other's photos; for the same photo
+  the last write wins. Gallery thumbnails and copying from the gallery ignore them.
+- RAW settings need the own renderer: other sensors and undecodable files take none. A sensor
+  area clipped in one channel is rendered neutral; colour there is not reconstructed.

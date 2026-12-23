@@ -110,6 +110,12 @@ pub struct Config {
     pub raw: RawMode,
     /// Size limit of the developed RAW cache in gigabytes; 0 turns it off.
     pub raw_cache_gb: u32,
+    pub lut_folder: Option<PathBuf>,
+    /// File name of the chosen LUT in that folder.
+    pub lut: Option<String>,
+    /// How much of the LUT is applied, in percent.
+    pub lut_strength: u8,
+    pub lut_on: bool,
     pub window: Option<WindowGeometry>,
 }
 
@@ -125,6 +131,10 @@ impl Default for Config {
             arrows: ArrowAction::default(),
             raw: RawMode::default(),
             raw_cache_gb: 20,
+            lut_folder: None,
+            lut: None,
+            lut_strength: 100,
+            lut_on: true,
             window: None,
         }
     }
@@ -137,6 +147,7 @@ impl Config {
             .and_then(|bytes| serde_json::from_slice(&bytes).ok())
             .unwrap_or_default();
         config.thumb_scale = config.thumb_scale.clamp(MIN_THUMB_SCALE, MAX_THUMB_SCALE);
+        config.lut_strength = config.lut_strength.min(100);
         config
     }
 
@@ -167,6 +178,11 @@ pub fn thumb_store_file() -> PathBuf {
         .or_else(|| dirs::cache_dir().map(|dir| dir.join("rawv")))
         .unwrap_or_default()
         .join("thumbs.redb")
+}
+
+/// The RAW settings of the user's photos: beside the settings, not in a cache folder.
+pub fn develop_file() -> PathBuf {
+    config_file().with_file_name("develop.json")
 }
 
 pub fn developed_dir() -> PathBuf {

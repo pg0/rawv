@@ -10,14 +10,19 @@ use egui::{
 
 use crate::command::{self, Command, Direction, Mode, Setting};
 use crate::config::{self, ArrowAction, Config, WheelAction, WindowGeometry};
+use crate::develops::DevelopStore;
 use crate::draw;
 use crate::filework::{Cut, Done, FileWorker, Job, Outcome};
 use crate::gallery::{Gallery, GalleryContext, layout};
 use crate::library::lister::{ListResult, Lister};
 use crate::library::listing::{ImageEntry, SortOrder};
+use crate::luts::LutShelf;
 use crate::media::crop::{self, Area, Replaced};
+use crate::media::develop::Develop;
 use crate::media::developed::DevelopedCache;
+use crate::media::formats::Kind;
 use crate::media::load::{RawMode, Rendition, Source};
+use crate::media::lut::Look;
 use crate::media::orientation::Orientation;
 use crate::media::pixels::{self, Channels};
 use crate::media::rate::RateOutcome;
@@ -33,7 +38,7 @@ use crate::thumbs::service::ThumbService;
 use crate::thumbs::store::ThumbStore;
 use crate::viewer::crop::to_area;
 use crate::viewer::loader::{FullLoader, LoadState};
-use crate::viewer::{Viewer, ViewerContext};
+use crate::viewer::{Viewer, ViewerContext, panel};
 
 const HEADER_HEIGHT: f32 = 44.0;
 const TOAST_SECONDS: f64 = 2.2;
@@ -82,6 +87,16 @@ pub struct App {
     thumbs: ThumbService,
     lister: Lister,
     loader: FullLoader,
+    luts: LutShelf,
+    /// The panel beside the viewer is open. Not kept between sessions.
+    look_panel: bool,
+    /// It was opened in fullscreen, where it is otherwise hidden.
+    panel_over_fullscreen: bool,
+    develops: DevelopStore,
+    /// The photo last on screen, to see when another one comes.
+    on_screen: Option<PathBuf>,
+    /// The strength slider is being dragged.
+    sliding: bool,
     developed: DevelopedCache,
     files: FileWorker,
     /// For the picture that follows the pointer while an image is dragged out.
@@ -124,10 +139,17 @@ impl App {
             &config::developed_dir(),
             config::raw_cache_bytes(config.raw_cache_gb),
         );
+        let (develops, unreadable) = DevelopStore::open(&config::develop_file(), repaint.clone());
         let mut app = Self {
             thumbs: ThumbService::new(store.clone(), repaint.clone()),
             lister: Lister::new(repaint.clone()),
-            loader: FullLoader::new(repaint.clone(), developed.clone()),
+            loader: FullLoader::new(repaint.clone(), developed.clone(), develops.settings()),
+            panel_over_fullscreen: false,
+            develops,
+            on_screen: None,
+            luts: LutShelf::new(repaint.clone()),
+            look_panel: false,
+            sliding: false,
             files: FileWorker::new(store.clone(), developed.clone(), repaint.clone()),
             developed,
             thumb_store: store,
@@ -157,10 +179,13 @@ impl App {
             repaint,
             config,
         };
+        if let Some(failure) = unreadable {
+            app.say(failure);
+        }
         let initial = startup.open.or_else(|| app.config.last_folder.clone());
         if let Some(path) = initial {
             app.open(&path);
-            app.publish_wanted();
+            app.publish_wanted(None);
         }
         app
     }
@@ -173,15 +198,11 @@ impl App {
         self.fullscreen
     }
 
-    /// Asks Windows for a dark title bar in the first pass, while the window is still hidden,
-    /// and brings the window to the front in the second, once it shows: Windows redraws the
-    /// title bar in the new colours only when the window's activation changes, and a window
-    /// opened from Explorer is expected in front. A scripted run stays in the background.
+    /// Brings the window to the front in the second pass, once it shows: a window opened from
+    /// Explorer is expected in front. A scripted run stays in the background.
     fn prepare_window(&self, ctx: &egui::Context) {
-        match ctx.cumulative_pass_nr() {
-            0 => ctx.send_viewport_cmd(ViewportCommand::SetTheme(egui::SystemTheme::Dark)),
-            1 if self.script.is_none() => ctx.send_viewport_cmd(ViewportCommand::Focus),
-            _ => {}
+        if ctx.cumulative_pass_nr() == 1 && self.script.is_none() {
+            ctx.send_viewport_cmd(ViewportCommand::Focus);
         }
     }
 
@@ -205,6 +226,8 @@ impl App {
         self.lister.is_idle()
             && self.thumbs.is_idle()
             && self.loader.is_idle()
+            && self.luts.is_idle()
+            && self.develops.is_idle()
             && self.developed.is_idle()
             && self.thumb_store.is_idle()
             && self.files.is_idle()
@@ -236,14 +259,26 @@ impl App {
             && let Some(images) = self.gallery.images_of(0)
             && let Some(index) = images.iter().position(|e| e.id.path == entry.id.path)
         {
-            self.viewer = Some(Viewer::new(images, index, Some(0), self.config.raw));
+            self.view(Viewer::new(images, index, Some(0), self.config.raw));
             return;
         }
         self.gallery.open(folder, &mut self.lister);
         self.config.last_folder = Some(folder.to_path_buf());
         let mut viewer = Viewer::new(Arc::from(vec![entry]), 0, None, self.config.raw);
         viewer.awaits_folder = true;
+        self.view(viewer);
+    }
+
+    /// Shows `viewer` in place of the gallery.
+    fn view(&mut self, mut viewer: Viewer) {
+        viewer.settings = self.develops.settings();
         self.viewer = Some(viewer);
+    }
+
+    /// Whether the panel is beside the viewer. Fullscreen hides it unless it was opened
+    /// there.
+    fn panel_shown(&self) -> bool {
+        self.look_panel && (!self.fullscreen || self.panel_over_fullscreen)
     }
 
     fn on_listing(&mut self, result: ListResult) {
@@ -278,6 +313,7 @@ impl App {
             return;
         }
         self.fullscreen = fullscreen;
+        self.panel_over_fullscreen = false;
         ctx.send_viewport_cmd(ViewportCommand::Fullscreen(fullscreen));
         // The system puts a window that was snapped to a screen edge back where it was
         // before the snap, so the place it had when it went fullscreen is set again.
@@ -434,14 +470,120 @@ impl App {
             .orientations
             .effective(&entry.id.path, loaded.orientation);
         let area = to_area(area);
+        let look = self.loader.look();
+        let develop = self.develop_of(&entry);
         Some((
             entry,
             Cut {
                 rendition,
                 orientation,
                 area,
+                develop,
+                look,
             },
         ))
+    }
+
+    /// The RAW settings of `entry`, neutral for other files.
+    fn develop_of(&self, entry: &ImageEntry) -> Develop {
+        if entry.kind == Kind::Raw {
+            self.develops.of(&entry.id)
+        } else {
+            Develop::default()
+        }
+    }
+
+    /// Gives the viewed photo other RAW settings.
+    fn develop(&mut self, change: impl FnOnce(&mut Develop)) {
+        let Some(entry) = self.viewer.as_ref().and_then(Viewer::current) else {
+            return;
+        };
+        if entry.kind != Kind::Raw {
+            self.say("Only RAW files can be developed");
+            return;
+        }
+        if let Some(reason) = self.loader.no_film(&entry.id) {
+            let reason = reason.to_owned();
+            self.say(reason);
+            return;
+        }
+        let id = entry.id.clone();
+        let mut settings = self.develops.of(&id);
+        change(&mut settings);
+        if settings != self.develops.of(&id) {
+            self.develops.set(&id, settings);
+            self.loader.settings_changed();
+            if let Some(viewer) = &mut self.viewer {
+                viewer.developing = self.sliding;
+            }
+        }
+    }
+
+    /// Why there is nothing for Save copy to write.
+    fn nothing_to_save(&mut self) -> &'static str {
+        match self.lut_file() {
+            None => "Choose a LUT or adjust a RAW photo first \u{b7} D opens the panel",
+            Some(_) if !self.config.lut_on => "The LUT is off \u{b7} V turns it on",
+            Some(file) => match self.luts.table(&file) {
+                None => "The LUT is still being read",
+                Some(_) => "The LUT cannot be read \u{b7} choose another one",
+            },
+        }
+    }
+
+    /// Writes the viewed picture as shown, with its settings and the look, as a new file.
+    fn save_copy(&mut self) {
+        let Some(viewer) = &self.viewer else {
+            return;
+        };
+        let adjusted = viewer
+            .current()
+            .is_some_and(|entry| !self.develop_of(entry).is_neutral());
+        if self.loader.look().is_none() && !adjusted {
+            let reason = self.nothing_to_save();
+            self.say(reason);
+            return;
+        }
+        let Some(viewer) = &self.viewer else {
+            return;
+        };
+        let area = viewer.crop().shown();
+        let cropped = viewer.crop().applied.is_some();
+        let Some((entry, cut)) = self.viewer_cut(area) else {
+            self.say("Image is still loading");
+            return;
+        };
+        self.files.submit(entry, Job::SaveCopy(cut));
+        if cropped {
+            self.with_viewer(Viewer::mark_crop_saved);
+        }
+    }
+
+    /// The file of the chosen LUT.
+    fn lut_file(&self) -> Option<PathBuf> {
+        let folder = self.config.lut_folder.as_ref()?;
+        Some(folder.join(self.config.lut.as_ref()?))
+    }
+
+    /// Gives the loader the look the settings ask for.
+    fn publish_look(&mut self) {
+        let panel = self.panel_shown();
+        let mut keep = panel;
+        let mut look = None;
+        // Until a table is read, pictures show without it and are graded when it arrives.
+        if let Some(file) = self.lut_file().filter(|_| self.config.lut_on) {
+            match self.luts.table(&file) {
+                Some(Ok(lut)) => {
+                    look = Some(Look {
+                        lut: Arc::clone(lut),
+                        strength: self.config.lut_strength,
+                    });
+                }
+                Some(Err(_)) => {}
+                None => keep = true,
+            }
+        }
+        self.loader.set_grading(look, keep, panel);
     }
 
     /// Writes the crop of the viewed image through `job`, cropping to the marked area first.
@@ -482,6 +624,9 @@ impl App {
                         rendition,
                         orientation,
                         area,
+                        // The gallery shows pictures without settings or a look.
+                        develop: Develop::default(),
+                        look: None,
                     },
                 ))
             }),
@@ -575,6 +720,10 @@ impl App {
                 );
                 self.say(format!("Crop saved as {saved}"));
             }
+            (_, Ok(Outcome::CopySaved(path))) => {
+                let saved = path.file_name().unwrap_or(path.as_os_str());
+                self.say(format!("Copy saved as {}", saved.to_string_lossy()));
+            }
             (_, Ok(Outcome::Overwritten { entry, original })) => {
                 self.say(match original {
                     Replaced::Recycled => {
@@ -607,6 +756,11 @@ impl App {
                 let path = &done.entry.id.path;
                 self.with_viewer(|viewer| viewer.mark_crop_unsaved(path));
                 self.say(format!("{name} \u{b7} crop not saved: {error}"));
+            }
+            (Job::SaveCopy(_), Err(error)) => {
+                let path = &done.entry.id.path;
+                self.with_viewer(|viewer| viewer.mark_crop_unsaved(path));
+                self.say(format!("{name} \u{b7} copy not saved: {error}"));
             }
             (Job::Copy(_), Err(error)) => self.say(format!("Image not copied: {error}")),
         }
@@ -692,7 +846,7 @@ impl App {
             Command::OpenImage { roll, index } => {
                 if let Some(images) = self.gallery.images_of(roll) {
                     self.gallery.select(roll, index);
-                    self.viewer = Some(Viewer::new(images, index, Some(roll), self.config.raw));
+                    self.view(Viewer::new(images, index, Some(roll), self.config.raw));
                 }
             }
             Command::ToggleRoll(roll) => self.gallery.toggle_roll(roll),
@@ -739,6 +893,35 @@ impl App {
                 self.say("Thumbnail and RAW caches cleared");
             }
             Command::Set(setting) => self.apply(setting),
+            Command::ToggleLookPanel => {
+                self.look_panel = !self.panel_shown();
+                self.panel_over_fullscreen = self.look_panel && self.fullscreen;
+                self.sliding = false;
+                if self.look_panel {
+                    self.develops.refresh();
+                    if let Some(folder) = &self.config.lut_folder {
+                        self.luts.list(folder);
+                    }
+                }
+            }
+            Command::Develop(control, value) => {
+                self.develop(|settings| settings.set(control, value));
+            }
+            Command::ResetDevelop => self.develop(|settings| *settings = Develop::default()),
+            Command::ToggleLut => match self.config.lut {
+                Some(_) => self.apply(Setting::LutOn(!self.config.lut_on)),
+                None => self.say("Choose a LUT first \u{b7} D opens the panel"),
+            },
+            Command::ChooseLutFolder => {
+                let mut dialog = rfd::FileDialog::new();
+                if let Some(folder) = &self.config.lut_folder {
+                    dialog = dialog.set_directory(folder);
+                }
+                if let Some(folder) = dialog.pick_folder() {
+                    self.apply(Setting::LutFolder(folder));
+                }
+            }
+            Command::SaveCopy => self.save_copy(),
             Command::ToggleInfo => self.apply(Setting::Info(!self.config.show_info)),
             Command::ToggleWheelAction => self.apply(Setting::Wheel(self.config.wheel.toggled())),
             Command::ToggleArrowAction => {
@@ -886,6 +1069,26 @@ impl App {
                 self.gallery.set_sort(sort);
                 self.config.sort = sort;
             }
+            Setting::LutFolder(folder) => {
+                self.luts.list(&folder);
+                // A name chosen in another folder means another file here.
+                if self.config.lut_folder.as_ref() != Some(&folder) {
+                    self.config.lut = None;
+                }
+                self.config.lut_folder = Some(folder);
+            }
+            Setting::Lut(name) => {
+                self.config.lut_on |= name.is_some();
+                self.config.lut = name;
+                if let Some(file) = self.lut_file() {
+                    self.luts.retry(&file);
+                }
+            }
+            Setting::LutStrength(strength) => self.config.lut_strength = strength.min(100),
+            Setting::LutOn(on) => {
+                self.config.lut_on = on;
+                self.say(if on { "LUT on" } else { "LUT off" });
+            }
         }
     }
 
@@ -895,14 +1098,34 @@ impl App {
         self.config.thumb_scale = scale;
     }
 
-    /// Tells the loader which full-size images the current view needs.
-    fn publish_wanted(&mut self) {
+    /// Tells the loader which full-size images the current view needs, and how they look.
+    fn publish_wanted(&mut self, live: Option<u32>) {
+        self.publish_look();
+        let shown = self
+            .viewer
+            .as_ref()
+            .and_then(Viewer::current)
+            .map(|entry| entry.id.path.clone());
+        if shown != self.on_screen {
+            // Another running rawv may have settings for it by now.
+            if shown.is_some() {
+                self.develops.refresh();
+            }
+            self.on_screen = shown;
+        }
+        // Written when a slider comes to rest, not with every step of a drag.
+        if live.is_none() {
+            self.develops.save();
+            if let Some(viewer) = &mut self.viewer {
+                viewer.developing = false;
+            }
+        }
         let wanted = self
             .viewer
             .as_ref()
             .map(|viewer| viewer.wanted(&self.loader))
             .unwrap_or_default();
-        self.loader.want(&wanted);
+        self.loader.want(&wanted, live);
     }
 
     fn track_window(&mut self, ctx: &egui::Context) {
@@ -1010,6 +1233,7 @@ impl App {
                 "orientation": orientation,
                 "rating": entry.map(|entry| self.rating_of(entry)),
                 "crop": self.crop_state(viewer),
+                "full_resolution": loaded.is_some_and(|loaded| !loaded.reduced),
             })
         });
         let rolls: Vec<serde_json::Value> = self
@@ -1068,6 +1292,23 @@ impl App {
             "arrows": format!("{:?}", self.config.arrows),
             "raw": format!("{:?}", self.config.raw),
             "rolls": rolls,
+            "lut": {
+                "name": self.config.lut,
+                "strength": self.config.lut_strength,
+                "on": self.config.lut_on,
+                "active": self.loader.look().is_some(),
+                "panel": self.panel_shown(),
+                "files": self.luts.names(),
+            },
+            "develop": self.viewer.as_ref().and_then(Viewer::current).map(|entry| {
+                serde_json::json!({
+                    "settings": self.develop_of(entry),
+                    "unavailable": match entry.kind {
+                        Kind::Raw => self.loader.no_film(&entry.id),
+                        _ => Some("Only RAW files can be developed"),
+                    },
+                })
+            }),
             "viewer": viewer,
         });
         let written = std::fs::OpenOptions::new()
@@ -1189,7 +1430,7 @@ impl App {
         let listed = |values: &[(&str, Setting)]| {
             values
                 .iter()
-                .map(|(label, setting)| ((*label).to_owned(), *setting))
+                .map(|(label, setting)| ((*label).to_owned(), setting.clone()))
                 .collect::<Vec<_>>()
         };
         let size = layout::THUMB_SIZES[layout::thumb_size_index(self.gallery.thumb_scale)].1;
@@ -1516,6 +1757,12 @@ impl eframe::App for App {
         for done in self.files.poll() {
             self.on_file_done(done, &ctx);
         }
+        if let Some(failure) = self.luts.poll() {
+            self.say(failure);
+        }
+        if let Some(failure) = self.develops.poll() {
+            self.say(failure);
+        }
 
         // While a menu or list is open, the keys are its own: Escape closes it.
         let mut commands = if egui::Popup::is_any_open(&ctx) {
@@ -1550,7 +1797,38 @@ impl eframe::App for App {
             None => {}
         }
 
+        let panel_shown = self.panel_shown();
+        let settings = self
+            .viewer
+            .as_ref()
+            .and_then(Viewer::current)
+            .map(|entry| self.develop_of(entry))
+            .unwrap_or_default();
         if let Some(viewer) = &mut self.viewer {
+            let active = self.loader.look().is_some();
+            self.sliding = false;
+            if panel_shown {
+                let develop = match viewer.current() {
+                    Some(entry) if entry.kind == Kind::Raw => {
+                        self.loader.no_film(&entry.id).map_or(Ok(settings), Err)
+                    }
+                    _ => Err("Only RAW files can be developed"),
+                };
+                let shown = panel::Panel {
+                    photo: viewer.current().map(|entry| entry.id.path.as_path()),
+                    folder: self.config.lut_folder.as_deref(),
+                    files: self.luts.names(),
+                    chosen: self.config.lut.as_deref(),
+                    strength: self.config.lut_strength,
+                    on: self.config.lut_on,
+                    develop,
+                    active: active || !settings.is_neutral(),
+                }
+                .show(ui);
+                self.sliding = shown.sliding;
+                // They are meant for the photo on screen, so they run before a key that leaves it.
+                commands.splice(0..0, shown.commands);
+            }
             let cx = ViewerContext {
                 loader: &self.loader,
                 thumbs: &self.thumbs,
@@ -1559,8 +1837,17 @@ impl eframe::App for App {
                 show_info: self.config.show_info,
                 fullscreen: self.fullscreen,
                 wheel: self.config.wheel,
+                lut: self
+                    .config
+                    .lut
+                    .as_deref()
+                    .filter(|_| active)
+                    .map(panel::stem),
+                adjusted: !settings.is_neutral(),
             };
-            commands.extend(viewer.ui(ui, &cx));
+            egui::CentralPanel::default()
+                .frame(egui::Frame::NONE)
+                .show(ui, |ui| commands.extend(viewer.ui(ui, &cx)));
         } else {
             commands.extend(self.header(ui));
             let frame = egui::Frame::new().fill(theme::BACKGROUND);
@@ -1598,7 +1885,10 @@ impl eframe::App for App {
         if self.quitting && self.files.is_idle() {
             ctx.send_viewport_cmd(ViewportCommand::Close);
         }
-        self.publish_wanted();
+        let window = ctx.content_rect().size() * ctx.pixels_per_point();
+        let live = (self.sliding && self.panel_shown() && self.viewer.is_some())
+            .then(|| window.max_elem() as u32);
+        self.publish_wanted(live);
         self.update_title(&ctx);
         self.thumbs.end_frame();
         if let Some(entry) = self.drag_out.take() {
@@ -1625,6 +1915,7 @@ impl eframe::App for App {
     fn on_exit(&mut self, _gl: Option<&eframe::glow::Context>) {
         self.config.window = self.window;
         self.config.save();
+        self.develops.close();
     }
 }
 
@@ -1723,7 +2014,7 @@ impl SettingControl {
                         for (label, setting) in &options {
                             let text = RichText::new(label).font(theme::body(12.0));
                             if ui.selectable_label(*setting == current, text).clicked() {
-                                chosen = Some(Command::Set(*setting));
+                                chosen = Some(Command::Set(setting.clone()));
                             }
                         }
                     });

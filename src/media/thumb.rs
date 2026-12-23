@@ -12,6 +12,7 @@ use super::orientation::Orientation;
 use super::pixels::{self, Channels, Pixels};
 use super::probe::{Embedded, MediaFile, Probe};
 use super::raw;
+use super::svg;
 use super::xmp::Rating;
 
 pub const THUMB_LONG_EDGE: u32 = 480;
@@ -127,6 +128,11 @@ pub fn make_thumb(path: &Path, kind: Kind, want: ThumbQuality) -> Result<Thumb, 
             } else {
                 scaled_thumb(heic::decode(&data)?, Orientation::NORMAL, 0)
             }
+        }
+        Kind::Svg => {
+            let data = svg::read(path)?;
+            let pixels = svg::decode(&data, THUMB_LONG_EDGE)?;
+            scaled_thumb(pixels, Orientation::NORMAL, 0)
         }
     }
 }

@@ -67,7 +67,7 @@ impl Format {
     /// JPEG for photos, PNG for pictures that came from a lossless file.
     pub fn for_source(source: Source) -> Self {
         match source {
-            Source::Bitmap => Self::Png,
+            Source::Bitmap | Source::Svg => Self::Png,
             Source::Jpeg | Source::Heic | Source::RawPreview | Source::RawDeveloped => Self::Jpeg,
         }
     }
@@ -114,15 +114,29 @@ pub fn save(original: &Path, pixels: &Pixels, format: Format) -> Result<PathBuf,
         Format::Jpeg => pixels::encode_jpeg(pixels, JPEG_QUALITY)?,
         Format::Png => encode_png(pixels)?,
     };
+    write_beside(&encoded, |attempt| crop_name(original, attempt, format))
+}
+
+/// Writes a picture that was given a look as a new JPEG beside `original`, named
+/// `<name>_look.jpg`, numbered like [`save`] does.
+pub fn save_look(original: &Path, pixels: &Pixels) -> Result<PathBuf, MediaError> {
+    let encoded = pixels::encode_jpeg(pixels, JPEG_QUALITY)?;
+    write_beside(&encoded, |attempt| {
+        copy_name(original, "look", attempt, Format::Jpeg)
+    })
+}
+
+/// Writes `encoded` to the first of the names that no file has yet.
+fn write_beside(encoded: &[u8], name: impl Fn(u32) -> PathBuf) -> Result<PathBuf, MediaError> {
     for attempt in 1..=MAX_NAME_ATTEMPTS {
-        let path = crop_name(original, attempt, format);
+        let path = name(attempt);
         match std::fs::OpenOptions::new()
             .write(true)
             .create_new(true)
             .open(&path)
         {
             Ok(mut file) => {
-                let written = file.write_all(&encoded).and_then(|()| file.sync_all());
+                let written = file.write_all(encoded).and_then(|()| file.sync_all());
                 if let Err(error) = written {
                     drop(file);
                     let _ = std::fs::remove_file(&path);
@@ -134,7 +148,7 @@ pub fn save(original: &Path, pixels: &Pixels, format: Format) -> Result<PathBuf,
             Err(error) => return Err(error.into()),
         }
     }
-    Err(MediaError::new("every name for the cropped copy is taken"))
+    Err(MediaError::new("every name for the copy is taken"))
 }
 
 /// What became of the original when a crop took its place.
@@ -151,7 +165,7 @@ pub fn can_overwrite(path: &Path, kind: Kind) -> bool {
     match kind {
         Kind::Jpeg => true,
         Kind::Bitmap => is_png_name(path),
-        Kind::Raw | Kind::Heic => false,
+        Kind::Raw | Kind::Heic | Kind::Svg => false,
     }
 }
 
@@ -346,6 +360,11 @@ fn upright_xmp(body: &mut [u8]) {
 
 /// The name of the `attempt`th try at a free name for a cropped copy of `original`.
 fn crop_name(original: &Path, attempt: u32, format: Format) -> PathBuf {
+    copy_name(original, "crop", attempt, format)
+}
+
+/// Like [`crop_name`], for any kind of copy.
+fn copy_name(original: &Path, kind: &str, attempt: u32, format: Format) -> PathBuf {
     let stem = original
         .file_stem()
         .map_or_else(String::new, |stem| stem.to_string_lossy().into_owned());
@@ -366,7 +385,7 @@ fn crop_name(original: &Path, attempt: u32, format: Format) -> PathBuf {
     } else {
         String::new()
     };
-    original.with_file_name(format!("{stem}_crop{number}.{extension}"))
+    original.with_file_name(format!("{stem}_{kind}{number}.{extension}"))
 }
 
 /// PNG of `pixels`. Bitmaps are decoded with premultiplied alpha; PNG stores it straight.
@@ -554,5 +573,7 @@ mod tests {
         assert!(!can_overwrite(Path::new("a.webp"), Kind::Bitmap));
         assert!(!can_overwrite(Path::new("a.ARW"), Kind::Raw));
         assert!(!can_overwrite(Path::new("a.heic"), Kind::Heic));
+        assert!(!can_overwrite(Path::new("a.svg"), Kind::Svg));
+        assert_eq!(Format::for_source(Source::Svg), Format::Png);
     }
 }

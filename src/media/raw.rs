@@ -7,9 +7,11 @@ use rawler::RawImage;
 use rawler::decoders::RawDecodeParams;
 use rawler::imgop::develop::{Intermediate, ProcessingStep, RawDevelop};
 use rawler::imgop::xyz::Illuminant;
+use rawler::pixarray::Color2D;
 use rawler::rawsource::RawSource;
 
 use super::MediaError;
+use super::develop::Negative;
 use super::orientation::Orientation;
 use super::pixels::{self, Pixels};
 use super::render::{self, CameraColor};
@@ -40,11 +42,38 @@ pub fn develop(path: &Path, reference: Option<&Pixels>) -> Result<RawPixels, Med
     })
 }
 
+/// The sensor data of `path` to render again with the user's settings, and the orientation
+/// the container states. `None` for sensors the own renderer does not cover.
+pub fn negative(
+    path: &Path,
+    reference: Option<&Pixels>,
+) -> Result<Option<(Negative, Orientation)>, MediaError> {
+    let source = RawSource::new(path)?;
+    let decoder = rawler::get_decoder(&source).map_err(MediaError::from_display)?;
+    let params = RawDecodeParams::default();
+    let raw = decoder
+        .raw_image(&source, &params, false)
+        .map_err(MediaError::from_display)?;
+    let orientation = Orientation::from_exif(raw.orientation.to_u16());
+    let negative = demosaic(&raw)?.and_then(|(camera, color)| {
+        render::negative(&camera.data, camera.width, camera.height, &color, reference)
+    });
+    Ok(negative.map(|negative| (negative, orientation)))
+}
+
 /// Renders a three-colour sensor with a daylight colour matrix. Other sensors give `None`.
 fn render_three_colour(
     raw: &RawImage,
     reference: Option<&Pixels>,
 ) -> Result<Option<Pixels>, MediaError> {
+    Ok(demosaic(raw)?.and_then(|(camera, color)| {
+        render::render(&camera.data, camera.width, camera.height, &color, reference)
+    }))
+}
+
+/// The camera channels of a three-colour sensor with a daylight colour matrix, and what
+/// they mean. Other sensors give `None`.
+fn demosaic(raw: &RawImage) -> Result<Option<(Color2D<f32, 3>, CameraColor)>, MediaError> {
     let Some((_, matrix)) = raw.color_matrix_find_first([Illuminant::D65]) else {
         return Ok(None);
     };
@@ -77,13 +106,7 @@ fn render_three_colour(
             [matrix[6], matrix[7], matrix[8]],
         ],
     };
-    Ok(render::render(
-        &camera.data,
-        camera.width,
-        camera.height,
-        &color,
-        reference,
-    ))
+    Ok(Some((camera, color)))
 }
 
 /// The whole development as `rawler` does it, for sensors the own renderer does not cover.

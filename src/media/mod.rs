@@ -2,10 +2,12 @@
 
 pub mod animation;
 pub mod crop;
+pub mod develop;
 pub mod developed;
 pub mod formats;
 pub mod heic;
 pub mod load;
+pub mod lut;
 pub mod orientation;
 pub mod pixels;
 pub mod probe;
@@ -14,6 +16,8 @@ pub mod raw;
 pub mod remove;
 pub mod render;
 pub mod rotate;
+pub mod svg;
+mod svg_limits;
 pub mod thumb;
 pub mod tiff;
 pub mod xmp;
